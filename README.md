@@ -3,85 +3,102 @@
 [![npm](https://img.shields.io/npm/v/agy-remote-wecom)](https://www.npmjs.com/package/agy-remote-wecom)
 [![license](https://img.shields.io/npm/l/agy-remote-wecom)](LICENSE)
 
+![agy-remote-wecom](assets/hero.png)
+
 > Control local Antigravity (`agy`) CLI and background ACP sessions from WeCom (企业微信) on your phone: switch or resume sessions, send prompts and attachments, approve tool calls, switch models, and receive results. Docs and commands are in Chinese.
 
-在手机企业微信里遥控本机 Antigravity (`agy`)：管理终端与后台会话、收发消息与附件、切换模型与权限模式、审批工具调用、取回产物。本机通过企微智能机器人长连接直连，无需公网服务器。
+在手机企业微信里遥控本机 Antigravity (`agy`)——通过企微智能机器人长连接直连，无需公网服务器，凭证与数据全部留在本地。
 
-- **随时接着聊**：选择正在运行的终端或后台会话，或检索历史会话继续任务
-- **远程开工**：在常用终端新开标签页或后台 `agy acp` 启动会话，支持文字、图片和文件
-- **审批与回传**：需要授权的工具调用推送企微卡片确认，任务完成后自动回传结果与产物
-- **不串会话**：引用某条推送回复即自动路由到对应会话，多个任务并行互不干扰
-- **本机直连**：复用官方企微 WebSocket 长连接 SDK，凭证与数据仅保存在本机
+- **随时续聊 / 远程开工**：切换终端或后台会话、恢复历史会话，支持文字、图片与文件
+- **卡片审批与产物回传**：需要授权的工具调用推送企微卡片确认，完成后回传结果与产物
+- **多任务不串线**：引用推送回复即自动路由到对应会话，并行任务互不干扰
+- **开箱即用**：交互式终端向导一键完成配置、插件注册与绑定
 
-## 要求
+## 准备条件
 
 - **macOS**、**Node.js ≥ 22**、**Antigravity CLI (`agy`)**（已验证 1.5.9+）
-- 一个专用的**企业微信智能机器人**（工作台 → 智能机器人 → 创建机器人 → **API 模式 → 使用长连接**，获取 `BotID` 与 `Secret`）。同一机器人仅允许一条长连接，请勿与其他程序共用
+- 一个专用的**企业微信智能机器人**：工作台 → 智能机器人 → 创建机器人 → **API 模式 → 使用长连接**，获取 `BotID` 与 `Secret`（同一机器人仅允许一条长连接，请勿共用）
 
-## 安装与绑定
-
-**npm 全局安装（推荐）**
+## 快速开始
 
 ```sh
 npm install -g agy-remote-wecom
 agy-remote
 ```
 
-安装时 `postinstall` 会生成默认配置 `~/.config/agy-remote-wecom/config.json` 并向 `agy` 注册生命周期 Hook 插件；如需跳过自动步骤，可设 `AGY_REMOTE_SKIP_POSTINSTALL=1`（或 `npm install -g --ignore-scripts agy-remote-wecom`），之后运行 `agy-remote` 或 `agy-remote setup` 同样会完成全部初始化。
+1. 按终端向导填入 `BotID` 与 `Secret`（本地 `0600` 权限保存），自动注册 `agy` 插件并启动后台服务。
+2. 终端会显示 **6 位绑定码**，在手机企微单聊机器人发送该绑定码即完成绑定。
+3. 之后仅接受主人单聊消息；随时可再运行 `agy-remote` 配置常用目录别名、默认终端与偏好。
 
-**源码安装**
+<details>
+<summary>安装细节与常见问题（<code>command not found</code> / 跳过自动初始化）</summary>
 
-```sh
-git clone https://github.com/lukeinx/agy-remote-wecom.git
-cd agy-remote-wecom
-npm ci --ignore-scripts
-./bin/remote.mjs
-```
+- **自动初始化**：安装时 `postinstall` 会生成 `~/.config/agy-remote-wecom/config.json`、注册 `agy` 插件，并在检测到 `~/.local/bin` 存在且无同名冲突时写入轻量启动器（兼容 `nvm` 懒加载等场景，卸载时自动清理）。如需跳过，可设 `AGY_REMOTE_SKIP_POSTINSTALL=1` 或加 `--ignore-scripts`，之后运行 `agy-remote` / `agy-remote setup` 同样会完成初始化。
+- **`agy-remote: command not found`**：可直接用 `npx agy-remote-wecom` 启动，或将 npm 全局目录加入 `~/.zshrc`：
+  ```sh
+  echo 'export PATH="$(npm prefix -g)/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+  ```
 
-首次运行 `agy-remote`（或 `agy-remote setup`）会打开交互式 TUI 向导，引导填入 `BotID` 与 `Secret`（掩码输入，以 `0600` 权限写入本地配置）、安装 `agy` 插件、注册并启动 macOS `launchd` 服务，随后显示 6 位绑定码。在手机企微单聊机器人发送该绑定码即完成绑定，之后仅接受主人单聊消息；绑定后可在同一菜单内继续配置常用项目目录别名、默认终端与偏好。
-
-**会话自动命名**：新会话默认按首条输入生成短标题并同步到终端标签页（运行中 `⠋` / 完成 `·` / 失败 `×`）。未配置外部 API Key 时自动使用零延迟本地规则提取；如需 AI 中文短标题，可在 `config.json` 的 `tabTitle` 中填入任意 OpenAI 兼容接口地址与 `$环境变量` API Key（纯 HTTP 无状态请求，不创建临时 `agy` 会话）。
+</details>
 
 ## 手机上用
 
-选中会话后直接发送文字、图片或文件即可对话。图片和文件可先发送，5 分钟内补发文字合并投递（单批最多 10 件、单件不超过 100 MiB）。尚未选中会话时，消息会暂存并弹卡片选择已有会话或直接新建，无需重发。引用某条推送消息回复会自动路由到对应会话。
+选中会话后直接发送文字、图片或文件即可对话（图片/文件可先发，5 分钟内补发文字合并投递，单批最多 10 件、单件 ≤ 100 MiB）。未选会话时消息会暂存并弹卡片让你选择或新建，无需重发；引用某条推送回复会自动路由到对应会话。
 
-| 缩写 | 中文命令 | 作用 |
+| 命令 | 中文 | 作用 |
 |---|---|---|
 | `ls` | `活跃会话` | 查看并切换正在运行的终端或后台会话 |
-| `h` | `历史会话 [关键词]` | 检索并恢复 `agy` 历史会话 |
 | `n` | `创建会话 [目录] [消息]` | 打开新终端标签页启动 `agy` |
-| `nb` | `创建后台会话 [目录] [消息]` | 在 `agy acp` 后台启动新会话 |
-| `model` | `模型 [关键词]` | 切换后台会话或支持注入终端的模型 |
-| `think` | `思考强度 [low/medium/high]` | 切换当前模型支持的思考强度 |
+| `nb` | `创建后台会话 [目录] [消息]` | 不开终端，在后台（`agy acp`）启动会话 |
+| `h` | `历史会话 [关键词]` | 检索并恢复 `agy` 历史会话 |
+| `model` / `think` | `模型 [关键词]` / `思考强度` | 切换模型或思考强度（`low`/`medium`/`high`） |
+| `status` / `stop` | `状态` / `停止` | 查看状态与上下文占用 / 中断当前任务 |
+| `help` / `help all` | `帮助` / `更多帮助` | 查看常用命令与全部进阶命令 |
+
+> 中文命令与参数间需保留空格：例如 `思考强度 high`、`模型 flash` 是命令，`模型flash` 会作为普通消息发出。
+
+<details>
+<summary>更多手机端命令（权限模式、目录、命名、插话、产物、用量等）</summary>
+
+| 命令 | 中文 | 作用 |
+|---|---|---|
 | `mode` | `模式 [default/accept-edits/auto/plan]` | 切换后台会话权限模式（终端在电脑按 `Shift+Tab`） |
-| `name` | `命名 [名称 \| auto \| off \| model <id>]` | 手动改名、重新生成标题、切换命名模型或关闭自动命名 |
 | `cd` | `目录 [别名或路径]` | 切换新建会话的默认工作目录 |
-| `compact` | `压缩 [说明]` | 压缩后台会话上下文（需当前 ACP 支持） |
+| `name` | `命名 [名称 \| auto \| off \| model <id>]` | 手动改名、重新生成标题、切换命名模型或关闭自动命名 |
+| `steer` | `插话 <内容>` / `纠偏 <内容>` | 终端运行中插入纠偏指令，无需中断重来 |
 | `art` | `产物` / `查看产物` | 查看或下载当前会话生成的文档/图片产物 |
 | `recap` | `回顾` | 推送当前会话上一轮完整提问与最终回复 |
+| `compact` | `压缩 [说明]` | 压缩后台会话上下文（需当前后台会话支持） |
 | `remote` / `mute` | `关注` / `取关` | 开启全部终端任务完成推送 / 静音电脑端发起的任务推送 |
-| `steer` | `插话 <内容>` / `纠偏 <内容>` | 终端任务运行中插入纠偏指令，无需中断重来 |
 | `usage` / `quota` | `用量` / `额度` | 按模型分组查看剩余额度与重置时间（`用量 刷新` 强制刷新） |
-| `status` / `stop` / `restart` / `help` / `help all` | `状态` / `停止` / `重启 [force]` / `帮助` / `更多帮助` | 查看状态与上下文占用、中断任务、重启服务、查看常用与更多命令 |
+| `restart` | `重启 [force]` | 重启本地服务 |
 
-中文命令与参数间需保留空格：`模型 high` 是命令，`模型high` 会作为普通消息发出。
+</details>
 
 ## 电脑端配置与 CLI
 
-所有配置集中在 `~/.config/agy-remote-wecom/config.json`（JSONC 格式，支持 `//` 注释，保存即热生效；完整字段见 [config.example.json](config.example.json)）。在 `agy` 对话框输入 `/remote` 也可直接唤出交互菜单提示、配置文件路径与常用终端命令（0 Token）。
+运行 `agy-remote` 可在终端交互菜单完成全部配置；在 `agy` 对话框输入 `/remote` 也可随时唤出状态提示与常用命令（0 Token）。配置文件位于 `~/.config/agy-remote-wecom/config.json`（支持 `//` 注释，保存即热生效；完整字段见 [config.example.json](config.example.json)）。
 
 | 命令 | 作用 |
 |---|---|
-| `agy-remote` | 打开终端交互式配置菜单（机器人、会话命名、目录别名、偏好、绑定与启停） |
-| `agy-remote setup` | 交互式配置凭证、安装插件、启动服务并等待绑定 |
-| `agy-remote config` / `agy-remote edit` | 查看生效配置 / 用系统编辑器打开 `config.json` 并自动校验 |
-| `agy-remote status` / `agy-remote usage` | 查看守护进程与活跃会话状态 / 查询模型剩余额度 |
-| `agy-remote bind` | 重新生成 6 位绑定码并更换绑定主人 |
+| `agy-remote` | 打开终端交互式配置菜单 |
+| `agy-remote setup` / `bind` | 引导初始化 / 重新生成 6 位绑定码并更换主人 |
+| `agy-remote config` / `edit` | 查看生效配置 / 用系统编辑器打开并自动校验 |
+| `agy-remote status` / `usage` | 查看守护进程与活跃会话 / 查询模型剩余额度 |
 | `agy-remote alias [别名] [目录 \| rm 别名]` | 管理目录别名，供手机「创建会话」「目录」使用 |
-| `agy-remote name [名称 \| auto \| off \| model]` | 管理会话自动命名与标签标题 |
-| `agy-remote start \| stop \| restart [force]` | 管理 macOS `launchd` 后台服务（`run` 可在前台运行） |
-| `agy-remote install-plugin` / `agy-remote uninstall` | 安装或更新 `agy` 插件 / 停止服务并卸载插件 |
+| `agy-remote name [名称 \| auto \| off \| model]` | 管理会话自动命名与终端标签标题 |
+| `agy-remote start \| stop \| restart [force]` | 管理后台服务（`run` 可在前台运行） |
+| `agy-remote install-plugin` / `uninstall` | 安装或更新 `agy` 插件 / 停止服务并卸载插件 |
+
+<details>
+<summary>进阶说明：会话自动命名、权限审批与边界</summary>
+
+- **会话自动命名**：默认按首条输入生成短标题并同步到终端标签页（`⠋` 运行中 / `·` 完成 / `×` 失败）。未配置 API Key 时自动使用零延迟本地提取；如需 AI 中文短标题，可在 `config.json` 的 `tabTitle` 中填入任意 OpenAI 兼容接口地址与 `$环境变量` API Key（纯 HTTP 请求，不建临时会话）。
+- **权限审批与交互**：自动遵循 `~/.gemini/antigravity-cli/settings.json` 中的 `toolPermission: "always-proceed"` 与 `permissions.allow`；其余需要确认的工具调用按 `remoteConfirm`（默认 `ask-then-allow`，超时 10 分钟）推卡片到手机。终端会话中手机发起的轮次触发提问时，会推送单选/多选卡片到手机作答并回传继续执行。
+- **平台与安全边界**：主要支持 **macOS**（通过 `launchd` 管理后台服务；其他系统可通过 `agy-remote run` 前台运行，未声明完整支持）；电脑休眠或断网期间离线；后台会话继承本机 `agy` 环境，具备读写文件与执行命令能力。
+- **卸载**：先运行 `agy-remote uninstall` 停止服务并移除插件，再卸载 npm 包；`~/.config/agy-remote-wecom/` 下的配置与日志按需手动清理。
+
+</details>
 
 ## 支持的终端
 
@@ -106,21 +123,18 @@ npm ci --ignore-scripts
 
 </details>
 
-## 验证范围与边界
-
-- 主要支持平台为 **macOS**；其他系统可通过 `agy-remote run` 前台运行，未声明完整支持。
-- 仅接受已绑定主人的单聊消息；电脑休眠或断网期间离线。后台会话继承本机 `agy` 环境，具备读写文件与执行命令能力。
-- 权限审批会自动遵循 `~/.gemini/antigravity-cli/settings.json` 中的 `toolPermission: "always-proceed"` 与 `permissions.allow`；其余需要确认的工具调用按 `remoteConfirm`（默认 `ask-then-allow`，超时 10 分钟）推送到手机。终端会话中手机发起轮次触发 `ask_question` 时，会推送单选/多选卡片到手机作答并回传给模型继续执行。
-- 卸载前运行 `agy-remote uninstall` 停止服务并移除插件，再卸载 npm 包；配置与日志保留在 `~/.config/agy-remote-wecom/`，按需手动清理。
-
-## 开发
+## 源码运行与开发
 
 ```sh
 git clone https://github.com/lukeinx/agy-remote-wecom.git
 cd agy-remote-wecom
 npm ci --ignore-scripts
-npm run check
-npm run check:public
+./bin/remote.mjs          # 直接运行
+```
+
+```sh
+npm run check             # 语法检查与单测
+npm run check:public      # 公开发布安全检查
 agy plugin validate ./plugin
 ```
 

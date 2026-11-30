@@ -1,6 +1,6 @@
 {
   "name": "agy-remote-wecom",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Control local Antigravity (agy) CLI and background ACP sessions from WeCom.",
   "author": "lukeinx",
   "repository": {
@@ -29,8 +29,8 @@
     "node": ">=22.0.0"
   },
   "bin": {
-    "agy-remote": "./bin/remote.mjs",
-    "agy-remote-wecom": "./bin/remote.mjs"
+    "agy-remote": "bin/remote.mjs",
+    "agy-remote-wecom": "bin/remote.mjs"
   },
   "files": [
     "daemon",

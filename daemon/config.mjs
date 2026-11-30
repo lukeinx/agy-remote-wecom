@@ -165,26 +165,56 @@ function indentMultilineJson(value, baseIndent) {
 }
 
 function formatObjectEntries(entries, indent = '  ') {
-  const lines = [];
-  for (let i = 0; i < entries.length; i += 1) {
-    const entry = entries[i];
+  const prepared = entries.map((entry, i) => {
     const comma = i < entries.length - 1 ? ',' : '';
-    if (entry.beforeBlank && lines.length) lines.push('');
-    for (const c of entry.comments || []) lines.push(`${indent}// ${c}`);
-    if (entry.rawLines) {
-      for (let j = 0; j < entry.rawLines.length; j += 1) {
-        const suffix = j === entry.rawLines.length - 1 ? comma : '';
-        lines.push(`${indent}${entry.rawLines[j]}${suffix}`);
+    if (entry.rawLines) return {entry, comma, rawLines: entry.rawLines};
+    const base = `${indent}${JSON.stringify(entry.key)}: ${indentMultilineJson(entry.value, indent)}${comma}`;
+    const singleLine = !base.includes('\n');
+    return {entry, comma, base, singleLine};
+  });
+
+  // 同一分段内的单行行尾注释按列对齐（忽略超长行，避免把整段注释推太远）
+  const alignCols = new Array(prepared.length).fill(0);
+  let start = 0;
+  while (start < prepared.length) {
+    let end = start + 1;
+    while (end < prepared.length && !prepared[end].entry.beforeBlank) end += 1;
+    let col = 0;
+    for (let i = start; i < end; i += 1) {
+      const p = prepared[i];
+      if (p.singleLine && p.entry.inlineComment && p.base.length <= 44) {
+        col = Math.max(col, p.base.length);
       }
+    }
+    for (let i = start; i < end; i += 1) alignCols[i] = col;
+    start = end;
+  }
+
+  const lines = [];
+  for (let i = 0; i < prepared.length; i += 1) {
+    const p = prepared[i];
+    if (p.entry.beforeBlank && lines.length) lines.push('');
+    for (const c of p.entry.comments || []) lines.push(`${indent}// ${c}`);
+    if (p.rawLines) {
+      for (let j = 0; j < p.rawLines.length; j += 1) {
+        const suffix = j === p.rawLines.length - 1 ? p.comma : '';
+        lines.push(`${indent}${p.rawLines[j]}${suffix}`);
+      }
+    } else if (p.singleLine && p.entry.inlineComment) {
+      const pad = alignCols[i] > p.base.length ? ' '.repeat(alignCols[i] - p.base.length + 2) : '  ';
+      lines.push(`${p.base}${pad}// ${p.entry.inlineComment}`);
     } else {
-      lines.push(`${indent}${JSON.stringify(entry.key)}: ${indentMultilineJson(entry.value, indent)}${comma}`);
+      lines.push(p.base);
     }
   }
   return lines;
 }
 
-/** 将配置对象渲染为分段清晰、带中文注释的 JSONC 配置文件内容。 */
-export function formatConfigJsonc(raw = {}) {
+/**
+ * 将配置对象渲染为紧凑易读的 JSONC 配置文件（方案 B：行尾短注释 + 按需落盘非默认高级项）。
+ * 传入 `{includeDefaults: true}` 可输出含全部可选字段的完整参考模板（用于 config.example.json）。
+ */
+export function formatConfigJsonc(raw = {}, {includeDefaults = false} = {}) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const aliases = src.aliases ?? src.dirAliases ?? DEFAULTS.aliases;
   const rawTab = src.tabTitle && typeof src.tabTitle === 'object' && !Array.isArray(src.tabTitle) ? src.tabTitle : null;
@@ -200,53 +230,35 @@ export function formatConfigJsonc(raw = {}) {
 
   const tabKnownKeys = new Set(['enabled', 'apiUrl', 'apiKey', 'model', 'thinking']);
   const tabEntries = [
-    {
-      key: 'enabled',
-      value: tabEnabled,
-      comments: ['是否启用自动中文标题与终端标签状态图标（true | false）'],
-    },
-    {
-      key: 'apiUrl',
-      value: tabApiUrl,
-      comments: ['OpenAI 兼容 Chat Completions 接口地址（无状态直连，不建 agy 会话）'],
-    },
-    {
-      key: 'apiKey',
-      value: tabApiKey,
-      comments: ['API Key：支持 "$环境变量名"（读取同名环境变量）；留空则回退本地规则提取'],
-    },
-    {
-      key: 'model',
-      value: tabModel,
-      comments: ['命名模型 ID（默认 deepseek-v4.1-flash；DeepSeek 官方接口会自动映射为 deepseek-flash）'],
-    },
-    {
-      key: 'thinking',
-      value: tabThinking,
-      comments: ['思考链开关：off（默认，更快更省）| low'],
-    },
+    {key: 'enabled', value: tabEnabled},
+    {key: 'apiUrl', value: tabApiUrl},
+    {key: 'apiKey', value: tabApiKey, inlineComment: '支持 "$环境变量名"，留空回退本地提取'},
+    {key: 'model', value: tabModel},
+    {key: 'thinking', value: tabThinking, inlineComment: 'off | low'},
   ];
   if (rawTab) {
     for (const [k, v] of Object.entries(rawTab)) {
       if (!tabKnownKeys.has(k) && v !== undefined) tabEntries.push({key: k, value: v});
     }
   }
-  const tabTitleRawLines = [
-    '"tabTitle": {',
-    ...formatObjectEntries(tabEntries, '  '),
-    '}',
-  ];
+
+  const remoteConfirmTimeoutMs = src.remoteConfirmTimeoutMs ?? DEFAULTS.remoteConfirmTimeoutMs;
+  const localPort = src.localPort ?? DEFAULTS.localPort;
+  const agyBin = (typeof src.agyBin === 'string' && src.agyBin.trim()) ? src.agyBin.trim() : DEFAULTS.agyBin;
+  const acpProcessPerSession = typeof src.acpProcessPerSession === 'boolean'
+    ? src.acpProcessPerSession
+    : DEFAULTS.acpProcessPerSession;
+  const tmuxSession = src.tmuxSession ?? DEFAULTS.tmuxSession;
+  const kittySocket = src.kittySocket ?? DEFAULTS.kittySocket;
+  const nameWaitMs = src.nameWaitMs ?? DEFAULTS.nameWaitMs;
+  const idleCloseMs = src.idleCloseMs ?? DEFAULTS.idleCloseMs;
 
   const entries = [
     // 1. 企微机器人与主人绑定
     {
       key: 'botId',
       value: src.botId ?? DEFAULTS.botId,
-      comments: [
-        '==================== 1. 企微机器人与主人绑定（修改后需重启） ====================',
-        '在企业微信「工作台 → 智能机器人 → API 模式 → 长连接」获取 BotID 与 Secret',
-        '也可直接运行 `agy-remote setup` 通过向导填写',
-      ],
+      comments: ['企微机器人（工作台 → 智能机器人 → API 模式 → 长连接）'],
     },
     {
       key: 'secret',
@@ -255,135 +267,94 @@ export function formatConfigJsonc(raw = {}) {
     {
       key: 'ownerUserId',
       value: src.ownerUserId ?? DEFAULTS.ownerUserId,
-      comments: ['已绑定的主人企微 UserID；留空后运行 `agy-remote bind` 通过 6 位绑定码自动写入'],
+      inlineComment: '留空则通过 agy-remote bind 绑定',
     },
 
-    // 2. 会话与终端默认行为
+    // 2. 会话与权限
     {
       beforeBlank: true,
       key: 'terminal',
       value: src.terminal ?? DEFAULTS.terminal,
-      comments: [
-        '==================== 2. 会话与终端默认行为（保存即生效） ====================',
-        '手机「创建会话」打开的终端：',
-        '  auto（自动探测）| cmux | ghostty | iterm | wezterm | kitty | tmux | terminal | none（仅后台）',
-      ],
+      inlineComment: 'auto | cmux | ghostty | iterm | wezterm | kitty | tmux | terminal | none',
     },
     {
       key: 'defaultDir',
       value: src.defaultDir ?? DEFAULTS.defaultDir,
-      comments: ['新建会话的默认工作目录（支持 ~）'],
     },
     {
       key: 'defaultMode',
       value: src.defaultMode ?? DEFAULTS.defaultMode,
-      comments: [
-        '新建后台会话的默认权限模式：',
-        '  default（读写需确认）| accept-edits（自动允许改文件）| auto（自动允许编辑与安全命令）| plan（先规划后执行）',
-      ],
+      inlineComment: 'default | accept-edits | auto | plan',
     },
-
-    // 3. 远程权限确认
     {
-      beforeBlank: true,
       key: 'remoteConfirm',
       value: src.remoteConfirm ?? DEFAULTS.remoteConfirm,
-      comments: [
-        '==================== 3. 远程权限确认（保存即生效） ====================',
-        '手机端工具审批策略：',
-        '  ask-then-allow（弹卡片，超时自动放行）| ask（弹卡片，超时拒绝）| allow（全部自动放行，不弹卡片）',
-      ],
-    },
-    {
-      key: 'remoteConfirmTimeoutMs',
-      value: src.remoteConfirmTimeoutMs ?? DEFAULTS.remoteConfirmTimeoutMs,
-      comments: ['权限确认卡片超时时间（毫秒，范围 1000–86400000；默认 600000 = 10 分钟）'],
-    },
-
-    // 4. 目录别名
-    {
-      beforeBlank: true,
-      key: 'aliases',
-      value: aliases,
-      comments: [
-        '==================== 4. 目录别名（保存即生效） ====================',
-        '手机发「创建会话 <别名> 消息」或「目录 <别名>」时快速定位到对应路径（支持 ~）',
-        '也可通过 `agy-remote alias <别名> <目录>` / `agy-remote alias rm <别名>` 管理',
-      ],
-    },
-
-    // 5. 会话自动命名与终端 Tab 标题
-    {
-      beforeBlank: true,
-      rawLines: tabTitleRawLines,
-      comments: [
-        '==================== 5. 会话自动命名与终端 Tab 标题（保存即生效） ====================',
-      ],
-    },
-
-    // 6. 高级设置
-    {
-      beforeBlank: true,
-      key: 'localPort',
-      value: src.localPort ?? DEFAULTS.localPort,
-      comments: [
-        '==================== 6. 高级设置（按需调整，一般保持默认） ====================',
-        '本机守护进程监听端口（1024–65535，默认 18779；修改后需重启）',
-      ],
-    },
-    {
-      key: 'agyBin',
-      value: (typeof src.agyBin === 'string' && src.agyBin.trim()) ? src.agyBin.trim() : DEFAULTS.agyBin,
-      comments: ['agy 可执行文件命令名或绝对路径（默认 "agy"）'],
-    },
-    {
-      key: 'acpProcessPerSession',
-      value: typeof src.acpProcessPerSession === 'boolean' ? src.acpProcessPerSession : DEFAULTS.acpProcessPerSession,
-      comments: ['后台 ACP 会话是否按会话隔离独立进程（true | false；默认 true，修改后需重启）'],
-    },
-    {
-      key: 'tmuxSession',
-      value: src.tmuxSession ?? DEFAULTS.tmuxSession,
-      comments: ['tmux 终端适配器使用的会话名（terminal 为 tmux 时生效）'],
-    },
-    {
-      key: 'kittySocket',
-      value: src.kittySocket ?? DEFAULTS.kittySocket,
-      comments: ['kitty 终端远控 socket（如 "unix:/tmp/mykitty"；terminal 为 kitty 时按需填写）'],
-    },
-    {
-      key: 'nameWaitMs',
-      value: src.nameWaitMs ?? DEFAULTS.nameWaitMs,
-      comments: ['首条消息完成后等待自动命名返回的最大时长（毫秒，默认 5000）'],
-    },
-    {
-      key: 'idleCloseMs',
-      value: src.idleCloseMs ?? DEFAULTS.idleCloseMs,
-      comments: ['后台 ACP 会话空闲自动关闭时长（毫秒，默认 21600000 = 6 小时）'],
+      inlineComment: 'ask-then-allow | ask | allow',
     },
   ];
 
-  // 按需保留非默认的内部路径或调试字段，避免污染常规配置表
-  if (typeof src.agyDataDir === 'string' && src.agyDataDir.trim() && src.agyDataDir !== DEFAULTS.agyDataDir) {
+  if (includeDefaults || remoteConfirmTimeoutMs !== DEFAULTS.remoteConfirmTimeoutMs) {
     entries.push({
-      key: 'agyDataDir',
-      value: src.agyDataDir,
-      comments: ['自定义 agy 数据目录（删除则使用默认 ~/.gemini/antigravity-cli）'],
+      key: 'remoteConfirmTimeoutMs',
+      value: remoteConfirmTimeoutMs,
+      inlineComment: '确认卡片超时（毫秒，默认 10 分钟）',
     });
+  }
+
+  // 3. 目录别名
+  entries.push({
+    beforeBlank: true,
+    key: 'aliases',
+    value: aliases,
+  });
+
+  // 4. 会话自动命名（常用配置，默认展示方便直接修改模型与接口）
+  entries.push({
+    beforeBlank: true,
+    rawLines: [
+      '"tabTitle": {',
+      ...formatObjectEntries(tabEntries, '  '),
+      '}',
+    ],
+    comments: ['会话自动命名'],
+  });
+
+  // 5. 高级设置（仅在完整模板或偏离默认值时落盘）
+  const advancedEntries = [];
+  if (includeDefaults || localPort !== DEFAULTS.localPort) {
+    advancedEntries.push({key: 'localPort', value: localPort, inlineComment: '本机端口（需重启）'});
+  }
+  if (includeDefaults || agyBin !== DEFAULTS.agyBin) {
+    advancedEntries.push({key: 'agyBin', value: agyBin});
+  }
+  if (includeDefaults || acpProcessPerSession !== DEFAULTS.acpProcessPerSession) {
+    advancedEntries.push({key: 'acpProcessPerSession', value: acpProcessPerSession, inlineComment: '后台会话独立进程（需重启）'});
+  }
+  if (includeDefaults || tmuxSession !== DEFAULTS.tmuxSession) {
+    advancedEntries.push({key: 'tmuxSession', value: tmuxSession});
+  }
+  if (includeDefaults || Boolean(kittySocket)) {
+    advancedEntries.push({key: 'kittySocket', value: kittySocket, inlineComment: '如 "unix:/tmp/mykitty"'});
+  }
+  if (includeDefaults || nameWaitMs !== DEFAULTS.nameWaitMs) {
+    advancedEntries.push({key: 'nameWaitMs', value: nameWaitMs});
+  }
+  if (includeDefaults || idleCloseMs !== DEFAULTS.idleCloseMs) {
+    advancedEntries.push({key: 'idleCloseMs', value: idleCloseMs, inlineComment: '后台会话空闲关闭（毫秒，默认 6 小时）'});
+  }
+  if (typeof src.agyDataDir === 'string' && src.agyDataDir.trim() && src.agyDataDir !== DEFAULTS.agyDataDir) {
+    advancedEntries.push({key: 'agyDataDir', value: src.agyDataDir});
   }
   if (typeof src.inboxDir === 'string' && src.inboxDir.trim() && src.inboxDir !== DEFAULTS.inboxDir) {
-    entries.push({
-      key: 'inboxDir',
-      value: src.inboxDir,
-      comments: ['自定义入站附件暂存目录'],
-    });
+    advancedEntries.push({key: 'inboxDir', value: src.inboxDir});
   }
   if (typeof src.wsUrl === 'string' && src.wsUrl.trim()) {
-    entries.push({
-      key: 'wsUrl',
-      value: src.wsUrl,
-      comments: ['自定义企微长连接地址（仅调试用，须使用 wss://；修改后需重启）'],
-    });
+    advancedEntries.push({key: 'wsUrl', value: src.wsUrl, inlineComment: '仅调试，需重启'});
+  }
+  if (advancedEntries.length) {
+    advancedEntries[0].beforeBlank = true;
+    if (includeDefaults) advancedEntries[0].comments = ['高级设置（按需配置，平时可省略）'];
+    entries.push(...advancedEntries);
   }
 
   const knownKeys = new Set([
@@ -402,14 +373,12 @@ export function formatConfigJsonc(raw = {}) {
       beforeBlank: !addedCustomHeader,
       key: k,
       value: v,
-      comments: addedCustomHeader ? [] : ['自定义扩展项'],
     });
     addedCustomHeader = true;
   }
 
   return [
-    '// Agy Remote WeCom 配置文件（支持 // 注释与尾随逗号）',
-    '// 保存即可热生效；标明「需重启」的项修改后请执行：agy-remote restart',
+    '// Agy Remote WeCom 配置（支持 // 注释；保存即热生效，修改 botId / secret / localPort 需执行 agy-remote restart）',
     '{',
     ...formatObjectEntries(entries, '  '),
     '}',

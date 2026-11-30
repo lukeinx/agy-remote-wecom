@@ -27,11 +27,11 @@ import {writeNamingPref, namingStatusLabel, resolveApiKey} from '../daemon/namin
 import {fetchCliUsage, formatUsageBody, formatUsageClock} from '../daemon/usage.mjs';
 import {terminalNeedsAutomation} from '../daemon/terminals.mjs';
 import {runInteractiveMenu} from './menu.mjs';
+import {cleanupLocalBinEntry} from './local-bin.mjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const PLUGIN_DIR = path.join(ROOT, 'plugin');
 const INSTALLED_PLUGIN_DIR = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-remote-wecom');
-const LOCAL_BIN_LINK = path.join(os.homedir(), '.local', 'bin', 'agy-remote');
 
 function writePackagePointer() {
   const payload = JSON.stringify({
@@ -53,13 +53,7 @@ function cleanupPluginLegacySkills() {
 }
 
 function cleanupOwnedLocalBinLink() {
-  try {
-    if (!fs.lstatSync(LOCAL_BIN_LINK).isSymbolicLink()) return;
-    const target = path.resolve(path.dirname(LOCAL_BIN_LINK), fs.readlinkSync(LOCAL_BIN_LINK));
-    if (target === path.join(ROOT, 'bin', 'remote.mjs')) {
-      fs.unlinkSync(LOCAL_BIN_LINK);
-    }
-  } catch {}
+  cleanupLocalBinEntry({cliEntry: path.join(ROOT, 'bin', 'remote.mjs')});
 }
 
 export function installPlugin(agyBin = 'agy') {

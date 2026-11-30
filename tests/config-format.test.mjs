@@ -51,9 +51,25 @@ test('hasJsonComments ignores // and /* inside strings', () => {
   assert.equal(hasJsonComments(`/* real block */\n${flat}`), true);
 });
 
-test('formatConfigJsonc matches config.example.json and preserves custom fields without legacy noise', () => {
+test('formatConfigJsonc keeps default config compact, matches full config.example.json, and preserves custom fields', () => {
+  const compact = formatConfigJsonc();
   const exampleText = fs.readFileSync(path.resolve('config.example.json'), 'utf8');
-  assert.equal(formatConfigJsonc(), exampleText);
+  assert.equal(formatConfigJsonc({}, {includeDefaults: true}), exampleText);
+
+  // Compact user config keeps core fields + tabTitle, omits advanced defaults and verbose section banners
+  assert.doesNotMatch(compact, /====/);
+  assert.doesNotMatch(compact, /"localPort"|"idleCloseMs"|"acpProcessPerSession"/);
+  assert.match(compact, /"tabTitle": \{/);
+  assert.match(compact, /"model": "deepseek-v4\.1-flash"/);
+  assert.ok(compact.split('\n').length <= 28, `expected compact default config <= 28 lines, got ${compact.split('\n').length}`);
+  assert.match(compact, /"terminal": "auto",\s+\/\/ auto \|/);
+  assert.match(compact, /"defaultMode": "default",\s+\/\/ default \|/);
+  assert.match(compact, /"remoteConfirm": "ask-then-allow",\s+\/\/ ask-then-allow \|/);
+
+  // Full reference config.example.json stays concise while covering optional fields
+  assert.doesNotMatch(exampleText, /====/);
+  assert.match(exampleText, /"tabTitle": \{/);
+  assert.match(exampleText, /"localPort": 18779,/);
 
   const formatted = formatConfigJsonc({
     botId: 'aib_1',
@@ -78,19 +94,8 @@ test('formatConfigJsonc matches config.example.json and preserves custom fields 
     customFlag: true,
   });
 
-  // Contains all 6 numbered sections and blank lines between them
-  for (const marker of [
-    '1. 企微机器人与主人绑定',
-    '2. 会话与终端默认行为',
-    '3. 远程权限确认',
-    '4. 目录别名',
-    '5. 会话自动命名与终端 Tab 标题',
-    '6. 高级设置',
-  ]) {
-    assert.ok(formatted.includes(marker), `missing section marker: ${marker}`);
-  }
-  assert.ok(formatted.includes('\n\n  // ==================== 2.'));
   assert.doesNotMatch(formatted, /"dirAliases"|"tabTitleEnabled"|"namingModel"/);
+  assert.doesNotMatch(formatted, /"localPort"|"idleCloseMs"/);
 
   const parsed = parseJsonc(formatted);
   assert.equal(parsed.botId, 'aib_1');
@@ -98,6 +103,7 @@ test('formatConfigJsonc matches config.example.json and preserves custom fields 
   assert.equal(parsed.agyBin, '/opt/bin/agy-custom');
   assert.equal(parsed.tabTitle.thinking, 'low');
   assert.equal(parsed.tabTitle.apiKey, '$MY_KEY');
+  assert.equal(parsed.tabTitle.model, 'custom-fast');
   assert.equal(parsed.customFlag, true);
   assert.deepEqual(parsed.aliases, {demo: '~/projects/demo', app: '~/projects/app'});
 });
@@ -120,7 +126,9 @@ test('ensureConfigFileForEdit upgrades flat legacy JSON once, preserves user com
     assert.equal(first.migrated, true);
     const upgradedText = fs.readFileSync(file, 'utf8');
     assert.equal(hasJsonComments(upgradedText), true);
-    assert.match(upgradedText, /1\. 企微机器人与主人绑定/);
+    assert.match(upgradedText, /企微机器人/);
+    assert.match(upgradedText, /"tabTitle": \{/);
+    assert.doesNotMatch(upgradedText, /"localPort"/);
     const parsed = parseJsonc(upgradedText);
     assert.equal(parsed.botId, 'aib_legacy');
     assert.equal(parsed.agyBin, '/custom/bin/agy');

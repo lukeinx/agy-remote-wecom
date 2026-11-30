@@ -5,12 +5,22 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {execFileSync} from 'node:child_process';
 import {ensureDefaultConfigFile, CONFIG_FILE} from '../daemon/config.mjs';
+import {isGlobalPackageInstall, ensureLocalBinWrapper} from './local-bin.mjs';
 
 if (process.env.CI || process.env.AGY_REMOTE_SKIP_POSTINSTALL === '1') {
   process.exit(0);
 }
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), 'remote.mjs');
+const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+
+try {
+  if (isGlobalPackageInstall({packageRoot: ROOT})) {
+    ensureLocalBinWrapper({nodeBin: process.execPath, cliEntry: BIN});
+  }
+} catch {
+  // ~/.local/bin 写入失败不阻断安装
+}
 
 try {
   ensureDefaultConfigFile();
