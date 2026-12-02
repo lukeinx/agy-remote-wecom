@@ -36,6 +36,7 @@
     "daemon",
     "bin",
     "plugin",
+    "scripts",
     "README.md",
     "config.example.json",
     "LICENSE",
@@ -49,6 +50,7 @@
     "test": "node --test tests/*.test.mjs",
     "check": "for f in bin/*.mjs daemon/*.mjs plugin/*.mjs scripts/*.mjs tests/*.mjs; do node --check \"$f\" || exit 1; done && npm test",
     "check:public": "node scripts/check-public.mjs",
+    "check:linux": "node scripts/check-linux.mjs",
     "prepublishOnly": "npm run check && npm run check:public"
   }
 }
