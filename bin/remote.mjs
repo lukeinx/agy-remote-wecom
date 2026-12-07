@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// agy-remote-wecom 电脑端 CLI：管理单一配置表 ~/.config/agy-remote-wecom/config.json、企微绑定码与 launchd 守护进程。
+// agy-remote-wecom 电脑端 CLI：管理单一配置表 ~/.config/agy-remote-wecom/config.json、企微绑定码与后台守护进程（macOS launchd / Linux systemd）。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,7 +22,7 @@ import {
   BIND_MAX_FAILURES,
 } from '../daemon/config.mjs';
 import {loadAliases, saveAliases, tildeDir, missingDirs, expandDir, checkName} from '../daemon/aliases.mjs';
-import {health, startService, stopService, restartService, uninstallService} from '../daemon/service.mjs';
+import {health, startService, stopService, restartService, uninstallService, serviceBackend} from '../daemon/service.mjs';
 import {writeNamingPref, namingStatusLabel, resolveApiKey} from '../daemon/naming.mjs';
 import {fetchCliUsage, formatUsageBody, formatUsageClock} from '../daemon/usage.mjs';
 import {terminalNeedsAutomation} from '../daemon/terminals.mjs';
@@ -109,7 +109,10 @@ export function openConfigInEditor({
     spawnSyncFn('open', ['-t', file], {stdio: 'ignore'});
     return `✔ 已在系统文本编辑器中打开：${file}${migratedNote}（保存即热生效；修改 botId / secret / localPort 需执行 agy-remote restart）`;
   }
-  return `请使用编辑器打开配置文件：${file}${migratedNote}`;
+  const hint = platform === 'linux'
+    ? '（可先 `export EDITOR=nano`（或 vim）再执行 `agy-remote config edit`）'
+    : '';
+  return `请使用编辑器打开配置文件：${file}${migratedNote}${hint}`;
 }
 
 export function tryInstallPlugin(agyBin = 'agy', installer = installPlugin) {
@@ -730,7 +733,7 @@ if (isMainModule()) {
         '  bind                   重新生成 6 位企微绑定码并等待绑定完成',
         '  status | doctor        查看服务健康状态与活跃会话',
         '  usage | quota          按模型分组查看当前剩余额度与重置时间',
-        '  start | stop | restart 管理 macOS launchd 后台服务',
+        `  start | stop | restart 管理后台服务（${serviceBackend() === 'systemd' ? 'Linux systemd --user' : serviceBackend() === 'launchd' ? 'macOS launchd' : 'macOS launchd / Linux systemd'}）`,
         '  name [名称|auto|off|model <id|default|show>] 会话命名与模型设置',
         '  alias [别名] [目录]    查看或修改 config.json 中的目录别名（rm <别名> 删除）',
         '  install-plugin         仅安装/更新 agy 终端 Hook 插件',

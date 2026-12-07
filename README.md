@@ -16,7 +16,7 @@
 
 ## 准备条件
 
-- **macOS**、**Node.js ≥ 22**、**Antigravity CLI (`agy`)**（已验证 1.5.9+）
+- **macOS 或 Linux**（Linux 通过 systemd 用户实例管理后台服务；容器等无 systemd 的环境可用 `agy-remote run` 前台常驻）、**Node.js ≥ 22**、**Antigravity CLI (`agy`)**（已验证 1.5.9+）
 - 一个专用的**企业微信智能机器人**：工作台 → 智能机器人 → 创建机器人 → **API 模式 → 使用长连接**，获取 `BotID` 与 `Secret`（同一机器人仅允许一条长连接，请勿共用）
 
 ## 快速开始
@@ -95,14 +95,31 @@ agy-remote
 
 - **会话自动命名**：默认按首条输入生成短标题并同步到终端标签页（`⠋` 运行中 / `·` 完成 / `×` 失败）。未配置 API Key 时自动使用零延迟本地提取；如需 AI 中文短标题，可在 `config.json` 的 `tabTitle` 中填入任意 OpenAI 兼容接口地址与 `$环境变量` API Key（纯 HTTP 请求，不建临时会话）。
 - **权限审批与交互**：自动遵循 `~/.gemini/antigravity-cli/settings.json` 中的 `toolPermission: "always-proceed"` 与 `permissions.allow`；其余需要确认的工具调用按 `remoteConfirm`（默认 `ask-then-allow`，超时 10 分钟）推卡片到手机。终端会话中手机发起的轮次触发提问时，会推送单选/多选卡片到手机作答并回传继续执行。
-- **平台与安全边界**：主要支持 **macOS**（通过 `launchd` 管理后台服务；其他系统可通过 `agy-remote run` 前台运行，未声明完整支持）；电脑休眠或断网期间离线；后台会话继承本机 `agy` 环境，具备读写文件与执行命令能力。
+- **平台与安全边界**：支持 **macOS（launchd）与 Linux（systemd --user）** 的后台服务；容器或没有 systemd 用户会话的环境可通过 `agy-remote run` 前台运行；电脑休眠或断网期间离线；后台会话继承本机 `agy` 环境，具备读写文件与执行命令能力。
 - **卸载**：先运行 `agy-remote uninstall` 停止服务并移除插件，再卸载 npm 包；`~/.config/agy-remote-wecom/` 下的配置与日志按需手动清理。
 
 </details>
 
+## Linux 支持
+
+Linux 下后台服务由 **systemd 用户实例**管理（macOS 用 launchd），命令与 macOS 完全一致：
+
+```sh
+npm install -g agy-remote-wecom
+agy-remote config edit    # 填 botId / secret
+agy-remote start          # 写 unit 并 enable --now
+agy-remote status         # 健康检查
+agy-remote stop | restart | uninstall
+```
+
+- unit 文件：`~/.config/systemd/user/agy-remote-wecom.service`（遵循 `XDG_CONFIG_HOME`），`Restart=always` + `RestartSec=10`，日志仍写到 `~/.config/agy-remote-wecom/service.log`
+- 未登录也要常驻：`loginctl enable-linger $USER`
+- **容器 / 没有 systemd 用户总线**：`agy-remote start` 会直接报错并提示，改用 `agy-remote run` 前台运行（可放在 tmux/screen 里）
+- 终端联动：Linux 上可用 `tmux` / `wezterm` / `kitty`；Ghostty、iTerm2、Terminal.app 的适配依赖 macOS AppleScript，`auto` 会自动跳过，无可用终端时新建会话降级为后台 `agy acp` 会话
+
 ## 支持的终端
 
-支持 **Ghostty、cmux、iTerm2、WezTerm、kitty、tmux、Terminal.app**。默认 `auto` 自动探测当前运行中的终端；屏幕锁定或无可用终端时可改为创建后台会话。
+支持 **Ghostty、cmux、iTerm2、WezTerm、kitty、tmux、Terminal.app**（其中 Ghostty / iTerm2 / Terminal.app 仅 macOS）。默认 `auto` 自动探测当前运行中的终端；屏幕锁定或无可用终端时可改为创建后台会话。
 
 <details>
 <summary>终端配置与投递支持</summary>
@@ -111,12 +128,12 @@ agy-remote
 
 | 终端 | `terminal` | 要求 | 空闲终端无焦点投递 |
 |---|---|---|---|
-| Ghostty | `ghostty` | ≥ 1.3，允许 macOS 自动化控制 | 支持（≥ 1.4） |
+| Ghostty | `ghostty` | macOS；≥ 1.3，允许自动化控制 | 支持（≥ 1.4） |
 | cmux | `cmux` | `cmux ping` 可用 | 支持 |
-| iTerm2 | `iterm` | 允许 macOS 自动化控制 | 支持 |
-| WezTerm | `wezterm` | `wezterm cli list` 可用 | 支持 |
-| kitty | `kitty` | 开启远控并填写 `kittySocket` | 支持 |
-| tmux | `tmux` | ≥ 3.0，可用 `tmuxSession` 指定会话 | 支持 |
+| iTerm2 | `iterm` | macOS；允许自动化控制 | 支持 |
+| WezTerm | `wezterm` | 跨平台，`wezterm cli list` 可用 | 支持 |
+| kitty | `kitty` | 跨平台，开启远控并填写 `kittySocket` | 支持 |
+| tmux | `tmux` | ≥ 3.0（跨平台），可用 `tmuxSession` 指定会话 | 支持 |
 | Terminal.app | `terminal` | macOS 自带 | 仅运行中续跑，空闲时提示未投递 |
 
 `auto` 自动选择，`none` 仅使用后台会话。
@@ -135,6 +152,7 @@ npm ci --ignore-scripts
 ```sh
 npm run check             # 语法检查与单测
 npm run check:public      # 公开发布安全检查
+npm run check:linux       # Linux 环境自检
 agy plugin validate ./plugin
 ```
 

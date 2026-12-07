@@ -9,14 +9,23 @@ export const PENDING_MEDIA_TTL_MS = 5 * 60 * 1000;
 export const KICK_RETRY_DELAYS_MS = [10_000, 30_000];
 export const KICK_STABLE_MS = 60_000;
 
-export function notifyDesktop(title, body) {
-  if (process.platform !== 'darwin') return;
-  try {
-    execFile('osascript', [
-      '-e', 'on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run',
-      '--', String(body || ''), String(title || ''),
-    ], {timeout: 5000}, () => {});
-  } catch {}
+export function notifyDesktop(title, body, platform = process.platform, execFileFn = execFile) {
+  if (platform === 'darwin') {
+    try {
+      execFileFn('osascript', [
+        '-e', 'on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run',
+        '--', String(body || ''), String(title || ''),
+      ], {timeout: 5000}, () => {});
+    } catch {}
+    return;
+  }
+  if (platform === 'linux') {
+    // 没有桌面通知守护进程（无 DISPLAY / 无 notification daemon）时 notify-send 会失败，静默忽略。
+    try {
+      execFileFn('notify-send', ['--app-name=agy-remote-wecom', '--', String(title || 'Agy Remote'), String(body || '')],
+        {timeout: 5000}, () => {});
+    } catch {}
+  }
 }
 export const MARKDOWN_MAX_BYTES = 20_000;
 // 企微回调侧上限。官方文档（开发者中心「接收消息」）表述为「仅支持 100M 大小以内的文件

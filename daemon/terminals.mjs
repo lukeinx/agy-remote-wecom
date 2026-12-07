@@ -192,14 +192,16 @@ export async function resolveTerminal(cfg) {
 // loc 来自 hook 上报：{ tty, tmuxPane, tmuxSocket, weztermPane, kittyWindow, kittySocket, termProgram, cmuxSurface }
 
 /** 该终端位置能否被定位投递；返回适配器名或 null */
-export function injectKind(loc = {}) {
+export function injectKind(loc = {}, platform = process.platform) {
   if (loc.tmuxPane) return "tmux";
   if (loc.weztermPane) return "wezterm";
   if (loc.kittyWindow) return "kitty";
   if (loc.cmuxSurface) return "cmux";
   const tp = String(loc.termProgram || "").toLowerCase();
-  if (loc.tty && tp === "ghostty") return "ghostty";
-  if (loc.tty && (tp === "iterm.app" || tp === "iterm2")) return "iterm";
+  if (platform === "darwin") {
+    if (loc.tty && tp === "ghostty") return "ghostty";
+    if (loc.tty && (tp === "iterm.app" || tp === "iterm2")) return "iterm";
+  }
   return null;
 }
 const tmuxBase = (loc) => (loc.tmuxSocket ? ["-S", loc.tmuxSocket] : []);
