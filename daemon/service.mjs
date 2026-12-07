@@ -63,10 +63,18 @@ export function plist({node = process.execPath, packageRoot = root, runDir = RUN
 </dict></plist>\n`;
 }
 
-// systemd 的 quoting：值里 % 是 specifier，必须写成 %%；引号与反斜杠需要转义。
-const unitEscape = s => String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%');
+// systemd 的 quoting：值里 % 是 specifier，必须写成 %%；引号、反斜杠与换行符需要转义。
+// ExecStart= 参数内还会展开 $VAR/${VAR}（Environment= 不会），需额外将 $ 转义为 $$。
+const unitEscape = s => String(s)
+  .replace(/\\/g, '\\\\')
+  .replace(/"/g, '\\"')
+  .replace(/\r/g, '\\r')
+  .replace(/\n/g, '\\n')
+  .replace(/%/g, '%%');
 const unitQuote = s => `"${unitEscape(s)}"`;
+const unitExecQuote = s => `"${unitEscape(s).replace(/\$/g, '$$$')}"`;
 const unitEnv = (key, value) => `Environment=${unitQuote(`${key}=${value}`)}`;
+const unitPath = s => String(s).replace(/[\r\n]/g, '').replace(/%/g, '%%');
 
 /**
  * 生成 systemd 用户 unit（Linux）。
@@ -79,18 +87,17 @@ export function unitFile({node = process.execPath, packageRoot = root, runDir = 
     .filter(([, v]) => v !== undefined && v !== null)
     .map(([k, v]) => unitEnv(k, v))
     .join('\n');
-  const logFile = path.join(runDir, 'service.log');
+  const logFile = unitPath(path.join(runDir, 'service.log'));
   return `[Unit]
 Description=Agy Remote WeCom bridge
 Documentation=https://github.com/lukeinx/agy-remote-wecom
 After=network-online.target
-Wants=network-online.target
 # 与 launchd 的 KeepAlive 对齐：连续崩溃不进入 start-limit 冷却，由 RestartSec 控制节奏。
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=${unitQuote(node)} ${unitQuote(daemon)}
+ExecStart=${unitExecQuote(node)} ${unitExecQuote(daemon)}
 ${envLines}
 Restart=always
 RestartSec=10
@@ -123,6 +130,12 @@ function requireBackend(platform = process.platform) {
   return backend;
 }
 
+/** 判断 systemctl 错误是否属于「无 systemd 用户总线 / systemctl 不可用」。 */
+export function isSystemdNoBus(err, raw = String(err?.stderr || err?.stdout || err?.message || '').trim()) {
+  return err?.code === 'ENOENT'
+    || /Failed to connect to (the )?(user )?(scope )?bus|No such file or directory.*systemctl|systemctl: command not found/i.test(raw);
+}
+
 /** 调用 `systemctl --user`；失败时把「没有用户会话总线」翻译成可操作提示。 */
 async function systemctl(args, {timeout = 15_000, allowFail = false} = {}) {
   try {
@@ -131,9 +144,7 @@ async function systemctl(args, {timeout = 15_000, allowFail = false} = {}) {
   } catch (e) {
     const raw = String(e?.stderr || e?.stdout || e?.message || '').trim();
     if (allowFail) return '';
-    const noBus = e?.code === 'ENOENT'
-      || /Failed to connect to (the )?(user )?(scope )?bus|No such file or directory.*systemctl|systemctl: command not found/i.test(raw);
-    if (noBus) {
+    if (isSystemdNoBus(e, raw)) {
       throw new Error(
         `无法连接 systemd 用户实例（${raw.split('\n')[0] || 'systemctl 不可用'}）。\n`
         + '   容器或没有 systemd 用户会话的环境不支持自动后台服务：请改用 `agy-remote run` 前台常驻，'
@@ -153,13 +164,18 @@ export async function stopService({force = false} = {}) {
   const backend = requireBackend();
   if (!force) await assertIdle();
   if (backend === 'systemd') {
-    // disable --now 在 unit 未安装时也会报错，这里视为「已经停止」。
-    await systemctl(['disable', '--now', SYSTEMD_UNIT], {allowFail: true});
-    // 但如果是别的原因（权限/依赖）导致没停下来，必须明确报错，而不是假装已停止。
+    let disableErr = null;
+    try {
+      await systemctl(['disable', '--now', SYSTEMD_UNIT]);
+    } catch (e) {
+      disableErr = e;
+    }
+    // 如果是别的原因（权限/依赖）导致没停下来，必须明确报错，而不是假装已停止。
     const active = (await systemctl(['is-active', SYSTEMD_UNIT], {allowFail: true})).trim();
     if (active === 'active' || active === 'activating' || active === 'reloading') {
       throw new Error(`无法停止后台服务（systemctl 报告 ${active}），请检查 \`systemctl --user status ${SYSTEMD_UNIT}\``);
     }
+    if (disableErr && (await health())) throw disableErr;
     return;
   }
   try {await exec('launchctl', ['bootout', `${domain()}/${LABEL}`], {timeout: 15000});}
@@ -180,11 +196,13 @@ export async function startService() {
   await stopService({force: true});
   fs.mkdirSync(path.dirname(SERVICE_FILE), {recursive: true});
   if (backend === 'systemd') {
-    fs.writeFileSync(SERVICE_FILE, unitFile(), {mode: 0o644});
+    fs.writeFileSync(SERVICE_FILE, unitFile(), {mode: 0o600});
+    fs.chmodSync(SERVICE_FILE, 0o600);
     await systemctl(['daemon-reload']);
     await systemctl(['enable', '--now', SYSTEMD_UNIT]);
   } else {
     fs.writeFileSync(SERVICE_FILE, plist(), {mode: 0o600});
+    fs.chmodSync(SERVICE_FILE, 0o600);
     await exec('plutil', ['-lint', SERVICE_FILE], {timeout: 3000});
     await exec('launchctl', ['bootstrap', domain(), SERVICE_FILE], {timeout: 15000});
   }

@@ -110,23 +110,12 @@ agy-remote config edit    # 填 botId / secret
 agy-remote start          # 写 unit 并 enable --now
 agy-remote status         # 健康检查
 agy-remote stop | restart | uninstall
-npm run check:linux       # 环境自检：Node / systemd 用户实例 / agy / unit 生成
 ```
 
 - unit 文件：`~/.config/systemd/user/agy-remote-wecom.service`（遵循 `XDG_CONFIG_HOME`），`Restart=always` + `RestartSec=10`，日志仍写到 `~/.config/agy-remote-wecom/service.log`
 - 未登录也要常驻：`loginctl enable-linger $USER`
 - **容器 / 没有 systemd 用户总线**：`agy-remote start` 会直接报错并提示，改用 `agy-remote run` 前台运行（可放在 tmux/screen 里）
 - 终端联动：Linux 上可用 `tmux` / `wezterm` / `kitty`；Ghostty、iTerm2、Terminal.app 的适配依赖 macOS AppleScript，`auto` 会自动跳过，无可用终端时新建会话降级为后台 `agy acp` 会话
-
-<details>
-<summary>Linux 适配改动（相对上游）</summary>
-
-- `daemon/service.mjs`：新增 systemd `--user` 后端（`unitFile()`），按平台分发 launchd / systemd；`start/stop/restart/uninstall` 命令不变
-- `daemon/wecom.mjs`：桌面通知在 Linux 走 `notify-send`，macOS 仍用 AppleScript
-- `bin/remote.mjs`：帮助文案按平台显示服务管理器；`config edit` 在 Linux 提示设置 `$EDITOR`
-- `tests/service-linux.test.mjs`：覆盖 unit 生成、转义与平台分发
-
-</details>
 
 ## 支持的终端
 
@@ -163,6 +152,7 @@ npm ci --ignore-scripts
 ```sh
 npm run check             # 语法检查与单测
 npm run check:public      # 公开发布安全检查
+npm run check:linux       # Linux 环境自检
 agy plugin validate ./plugin
 ```
 

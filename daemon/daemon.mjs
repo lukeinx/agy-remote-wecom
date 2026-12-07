@@ -15,6 +15,7 @@ import {execFileSync} from 'node:child_process';
 import {RUN_DIR, CONFIG_FILE, loadConfig, saveOwner, ensureToken, updateConfigFile, readAgySettings, isToolAutoAllowedByAgy, VERSION, diskVersion} from './config.mjs';
 import {loadAliases, expandDir, tildeDir} from './aliases.mjs';
 import {WeComTransport, notifyDesktop} from './wecom.mjs';
+import {serviceBackend} from './service.mjs';
 import {AcpClient, configOf} from './acp.mjs';
 import {resolveTerminal, screenLocked, injectKind, injectText, injectEscape, setTabTitle, isAutomationPermissionError} from './terminals.mjs';
 import {
@@ -2742,7 +2743,8 @@ export async function handleCommand(text, media = [], ack = {media: false}, {quo
     if (process.env.AGY_REMOTE_NO_LISTEN !== '1') {
       setImmediate(() => { void shutdownDaemon(); });
     }
-    return plainText({head: '🔄 正在重启 Agy Remote 服务', body: 'launchd 将在数秒内拉起新进程并恢复连接。'});
+    const manager = serviceBackend() === 'systemd' ? 'systemd' : serviceBackend() === 'launchd' ? 'launchd' : '后台服务管理器';
+    return plainText({head: '🔄 正在重启 Agy Remote 服务', body: `${manager} 将在数秒内拉起新进程并恢复连接。`});
   }
   return helpText();
 }

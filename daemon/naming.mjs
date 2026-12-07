@@ -283,7 +283,7 @@ export function formatTabTitle(baseTitle, runStatus = 'idle', frame = 0) {
  *   避免每秒 spawn osascript 造成耗电或与输入注入争抢；
  * - 纯 tty OSC 终端可在 running 时按 frameMs 轻量刷新动画。
  */
-export function updateTargetTabStatus(t, nextStatus, {tabTitleEnabled = true, frameMs = 1000, animate, setTitleFn = setTabTitle} = {}) {
+export function updateTargetTabStatus(t, nextStatus, {tabTitleEnabled = true, frameMs = 1000, animate, setTitleFn = setTabTitle, platform = process.platform} = {}) {
   if (!t) return;
   if (t.tabTimer) {
     clearInterval(t.tabTimer);
@@ -301,7 +301,7 @@ export function updateTargetTabStatus(t, nextStatus, {tabTitleEnabled = true, fr
     t._lastTabTitle = title0;
     void setTitleFn(t.loc, title0);
   }
-  const usesSubprocess = Boolean(injectKind(t.loc));
+  const usesSubprocess = Boolean(injectKind(t.loc, platform));
   const shouldAnimate = typeof animate === 'boolean' ? animate : !usesSubprocess;
   if (nextStatus === 'running' && shouldAnimate) {
     t.tabTimer = setInterval(() => {

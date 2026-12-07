@@ -92,19 +92,31 @@ test('4. subprocess terminals (Ghostty/iTerm2/tmux) do not spawn per-second spin
     tabTimer: null,
   };
 
-  updateTargetTabStatus(ghosttyTarget, 'running', {tabTitleEnabled: true, frameMs: 20, setTitleFn: fakeSet});
+  updateTargetTabStatus(ghosttyTarget, 'running', {tabTitleEnabled: true, frameMs: 20, setTitleFn: fakeSet, platform: 'darwin'});
   assert.equal(ghosttyTarget.tabTimer, null, 'Ghostty must not start a polling AppleScript spinner');
   assert.equal(calls.length, 1);
   assert.equal(calls[0].title, '⠋ 测试会话');
 
   // Calling running again with the same title does not re-trigger osascript
-  updateTargetTabStatus(ghosttyTarget, 'running', {tabTitleEnabled: true, frameMs: 20, setTitleFn: fakeSet});
+  updateTargetTabStatus(ghosttyTarget, 'running', {tabTitleEnabled: true, frameMs: 20, setTitleFn: fakeSet, platform: 'darwin'});
   assert.equal(calls.length, 1);
 
   // Transition to done triggers one update
-  updateTargetTabStatus(ghosttyTarget, 'done', {tabTitleEnabled: true, frameMs: 20, setTitleFn: fakeSet});
+  updateTargetTabStatus(ghosttyTarget, 'done', {tabTitleEnabled: true, frameMs: 20, setTitleFn: fakeSet, platform: 'darwin'});
   assert.equal(calls.length, 2);
   assert.equal(calls[1].title, '· 测试会话');
+
+  // Cross-platform subprocess terminal (tmux) does not start a polling spinner on any platform
+  const tmuxCalls = [];
+  const tmuxTarget = {
+    kind: 'tui',
+    customName: '测试',
+    loc: {tmuxPane: '%1'},
+    tabTimer: null,
+  };
+  updateTargetTabStatus(tmuxTarget, 'running', {tabTitleEnabled: true, frameMs: 20, setTitleFn: (loc, title, opts) => tmuxCalls.push({loc, title, opts})});
+  assert.equal(tmuxTarget.tabTimer, null, 'tmux must not start a polling spinner');
+  assert.equal(tmuxCalls.length, 1);
 
   // Pure tty terminal without subprocess API can still animate with oscOnly=true
   const oscCalls = [];

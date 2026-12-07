@@ -123,13 +123,15 @@ test('AcpClient handles initialize, session/update, and session/request_permissi
 });
 
 test('terminal injectKind detection', () => {
-  assert.equal(injectKind({tmuxPane: '%1'}), 'tmux');
-  assert.equal(injectKind({weztermPane: '2'}), 'wezterm');
-  assert.equal(injectKind({kittyWindow: '3'}), 'kitty');
-  assert.equal(injectKind({tty: '/dev/ttys001', termProgram: 'ghostty'}), 'ghostty');
-  assert.equal(injectKind({tty: '/dev/ttys001', termProgram: 'ghostty', cmuxSurface: 's1'}), 'cmux');
-  assert.equal(injectKind({tty: '/dev/ttys002', termProgram: 'iTerm.app'}), 'iterm');
-  assert.equal(injectKind({tty: '/dev/ttys003', termProgram: 'Apple_Terminal'}), null);
+  assert.equal(injectKind({tmuxPane: '%1'}, 'linux'), 'tmux');
+  assert.equal(injectKind({weztermPane: '2'}, 'linux'), 'wezterm');
+  assert.equal(injectKind({kittyWindow: '3'}, 'linux'), 'kitty');
+  assert.equal(injectKind({tty: '/dev/ttys001', termProgram: 'ghostty'}, 'darwin'), 'ghostty');
+  assert.equal(injectKind({tty: '/dev/pts/1', termProgram: 'ghostty'}, 'linux'), null);
+  assert.equal(injectKind({tty: '/dev/ttys001', termProgram: 'ghostty', cmuxSurface: 's1'}, 'darwin'), 'cmux');
+  assert.equal(injectKind({tty: '/dev/ttys002', termProgram: 'iTerm.app'}, 'darwin'), 'iterm');
+  assert.equal(injectKind({tty: '/dev/pts/2', termProgram: 'iTerm.app'}, 'linux'), null);
+  assert.equal(injectKind({tty: '/dev/ttys003', termProgram: 'Apple_Terminal'}, 'darwin'), null);
 });
 
 test('wecom helpers: splitMarkdown, messageParts, disabledSelectionCard', () => {

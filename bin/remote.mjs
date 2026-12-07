@@ -112,7 +112,7 @@ export function openConfigInEditor({
   const hint = platform === 'linux'
     ? '（可先 `export EDITOR=nano`（或 vim）再执行 `agy-remote config edit`）'
     : '';
-  return `请使用编辑器打开配置文件：${file}${migratedNote} ${hint}`.trim();
+  return `请使用编辑器打开配置文件：${file}${migratedNote}${hint}`;
 }
 
 export function tryInstallPlugin(agyBin = 'agy', installer = installPlugin) {
@@ -733,7 +733,7 @@ if (isMainModule()) {
         '  bind                   重新生成 6 位企微绑定码并等待绑定完成',
         '  status | doctor        查看服务健康状态与活跃会话',
         '  usage | quota          按模型分组查看当前剩余额度与重置时间',
-        `  start | stop | restart 管理后台服务（${serviceBackend() === 'systemd' ? 'Linux systemd --user' : 'macOS launchd'}）`,
+        `  start | stop | restart 管理后台服务（${serviceBackend() === 'systemd' ? 'Linux systemd --user' : serviceBackend() === 'launchd' ? 'macOS launchd' : 'macOS launchd / Linux systemd'}）`,
         '  name [名称|auto|off|model <id|default|show>] 会话命名与模型设置',
         '  alias [别名] [目录]    查看或修改 config.json 中的目录别名（rm <别名> 删除）',
         '  install-plugin         仅安装/更新 agy 终端 Hook 插件',

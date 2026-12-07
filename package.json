@@ -36,7 +36,6 @@
     "daemon",
     "bin",
     "plugin",
-    "scripts",
     "README.md",
     "config.example.json",
     "LICENSE",

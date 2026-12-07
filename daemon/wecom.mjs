@@ -9,10 +9,10 @@ export const PENDING_MEDIA_TTL_MS = 5 * 60 * 1000;
 export const KICK_RETRY_DELAYS_MS = [10_000, 30_000];
 export const KICK_STABLE_MS = 60_000;
 
-export function notifyDesktop(title, body, platform = process.platform) {
+export function notifyDesktop(title, body, platform = process.platform, execFileFn = execFile) {
   if (platform === 'darwin') {
     try {
-      execFile('osascript', [
+      execFileFn('osascript', [
         '-e', 'on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run',
         '--', String(body || ''), String(title || ''),
       ], {timeout: 5000}, () => {});
@@ -22,7 +22,7 @@ export function notifyDesktop(title, body, platform = process.platform) {
   if (platform === 'linux') {
     // 没有桌面通知守护进程（无 DISPLAY / 无 notification daemon）时 notify-send 会失败，静默忽略。
     try {
-      execFile('notify-send', ['--app-name=agy-remote-wecom', String(title || 'Agy Remote'), String(body || '')],
+      execFileFn('notify-send', ['--app-name=agy-remote-wecom', '--', String(title || 'Agy Remote'), String(body || '')],
         {timeout: 5000}, () => {});
     } catch {}
   }
