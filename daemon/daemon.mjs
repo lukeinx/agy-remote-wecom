@@ -30,7 +30,7 @@ import {
 } from './models.mjs';
 import {fetchCliUsage, formatUsageBody, formatUsageClock} from './usage.mjs';
 import {processContext} from '../plugin/context.mjs';
-import {brainDir, transcriptFile, readSteps, turns, lastAnswer, artifacts, readContextUsage} from './transcript.mjs';
+import {brainDir, transcriptFile, readSteps, turns, lastAnswer, artifacts, readContextUsage, inspectTranscriptActivity} from './transcript.mjs';
 import {
   loadTitles,
   saveTitleEntry,
@@ -60,6 +60,16 @@ const HIST_LIST = 15;
 const VOTE_OPT_MAX = 20;
 const CARD_TTL_MS = 30 * 60000;
 const SYNC_WINDOW_MS = 2000;
+const DEFAULT_TERMINAL_WATCH_TIMING = {
+  acceptTimeoutMs: 15_000,
+  pollMs: 1_000,
+  busyGraceMs: 300_000,
+  settleQuietMs: 8_000,
+};
+let terminalWatchTiming = {...DEFAULT_TERMINAL_WATCH_TIMING};
+export function setTerminalWatchTimingForTest(overrides = null) {
+  terminalWatchTiming = overrides ? {...DEFAULT_TERMINAL_WATCH_TIMING, ...overrides} : {...DEFAULT_TERMINAL_WATCH_TIMING};
+}
 const EMPH_MAX = 10;
 const EMPH_NAME_MAX = 16;
 const EMPH_DESC_MAX = 15;
@@ -339,6 +349,10 @@ function makeRun(origin = 'mobile') {
     stopped: false,
     stopRequestedAt: 0,
     doneMsg: null,
+    acceptTimer: null,
+    completionTimer: null,
+    baselineSteps: 0,
+    baselineMtimeMs: 0,
     settle(msg = null) {
       if (this.settled) return false;
       this.settled = true;
@@ -1273,11 +1287,141 @@ function fmtDone(t, run, answerText, {fullyIdle = true} = {}) {
   });
 }
 
+function clearRunWatchers(run) {
+  if (!run) return;
+  if (run.acceptTimer) {
+    clearInterval(run.acceptTimer);
+    clearTimeout(run.acceptTimer);
+    run.acceptTimer = null;
+  }
+  if (run.completionTimer) {
+    clearInterval(run.completionTimer);
+    clearTimeout(run.completionTimer);
+    run.completionTimer = null;
+  }
+}
+
+function snapshotTranscriptBaseline(t, run) {
+  const before = inspectTranscriptActivity(liveConfig().agyDataDir, t.sessionId, {transcriptPath: t.transcriptPath});
+  run.baselineSteps = before.stepCount;
+  run.baselineMtimeMs = before.mtimeMs;
+}
+
+function dispatchNextQueuedTui(t) {
+  if (!t.queue.length || t.busy || t.pendingMobileRun) return;
+  const next = t.queue.shift();
+  if (!injectKind(t.loc)) return;
+  const nextRun = makeRun('mobile');
+  nextRun.asyncPushed = true;
+  t.pendingMobileRun = nextRun;
+  setTimeout(() => {
+    if (t.pendingMobileRun !== nextRun) return;
+    snapshotTranscriptBaseline(t, nextRun);
+    injectText(t.loc, next.text).then(() => watchTerminalAcceptance(t, nextRun)).catch((e) => {
+      t.pendingMobileRun = null;
+      nextRun.error = e.message;
+      nextRun.settle(fmtFail(t, nextRun));
+      void sendText(nextRun.doneMsg).catch(() => {});
+    });
+  }, 300);
+}
+
+function watchTranscriptCompletion(t, run) {
+  if (run.completionTimer) {
+    clearInterval(run.completionTimer);
+    clearTimeout(run.completionTimer);
+    run.completionTimer = null;
+  }
+  const {pollMs, settleQuietMs} = terminalWatchTiming;
+  run.completionTimer = setInterval(() => {
+    if (t.currentRun !== run || !t.busy || !isLiveTarget(t)) {
+      clearInterval(run.completionTimer);
+      run.completionTimer = null;
+      return;
+    }
+    const cfg = liveConfig();
+    const act = inspectTranscriptActivity(cfg.agyDataDir, t.sessionId, {
+      transcriptPath: t.transcriptPath,
+      baselineSteps: run.startStepCount,
+    });
+    if (act.stepCount > run.startStepCount && act.isTerminalAnswer && (Date.now() - act.mtimeMs) >= settleQuietMs) {
+      clearRunWatchers(run);
+      t.busy = false;
+      t.currentRun = null;
+      const steps = readSteps(act.file || t.transcriptPath || transcriptFile(cfg.agyDataDir, t.sessionId));
+      const current = lastAnswer(steps.slice(run.startStepCount));
+      if (current?.question && !t.firstInput) t.firstInput = clip(current.question, 80);
+      refreshTargetContext(t, act.file || t.transcriptPath || '');
+      saveTuiSessions();
+      updateTargetTabStatus(t, 'done', {tabTitleEnabled: readNamingPref(cfg).enabled});
+      cancelPermissions(t);
+      const msg = fmtDone(t, run, current?.answer || '（本轮无文本输出）');
+      run.settle(msg);
+      if (run.asyncPushed && msg) {
+        notePush(t);
+        void sendText(msg).catch(() => {});
+      }
+      log(`transcript fallback settled sid=${t.sessionId.slice(0, 8)} steps=${steps.length}`);
+      dispatchNextQueuedTui(t);
+    }
+  }, pollMs);
+  run.completionTimer.unref?.();
+}
+
 function watchTerminalAcceptance(t, run) {
   if (t.pendingMobileRun !== run) return;
-  run.acceptTimer = setTimeout(() => {
-    if (t.pendingMobileRun !== run) return;
+  clearRunWatchers(run);
+  const startedAt = Date.now();
+  let lastActiveAt = startedAt;
+  let lastSeenMtimeMs = run.baselineMtimeMs || 0;
+  let lastSeenSteps = run.baselineSteps || 0;
+  let deferredLogged = false;
+  const {acceptTimeoutMs, pollMs, busyGraceMs} = terminalWatchTiming;
+
+  run.acceptTimer = setInterval(() => {
+    if (t.pendingMobileRun !== run) {
+      clearInterval(run.acceptTimer);
+      run.acceptTimer = null;
+      return;
+    }
+    const cfg = liveConfig();
+    const now = Date.now();
+    const act = inspectTranscriptActivity(cfg.agyDataDir, t.sessionId, {
+      transcriptPath: t.transcriptPath,
+      baselineSteps: run.baselineSteps,
+      now,
+    });
+
+    if (act.hasNewUserInput) {
+      clearRunWatchers(run);
+      t.busy = true;
+      t.currentRun = run;
+      t.pendingMobileRun = null;
+      run.startStepCount = act.lastUserIndex >= 0 ? act.lastUserIndex : (run.baselineSteps || 0);
+      if (act.file && !t.transcriptPath) t.transcriptPath = act.file;
+      log(`terminal accepted via transcript sid=${t.sessionId.slice(0, 8)} steps=${act.stepCount}`);
+      updateTargetTabStatus(t, 'running', {tabTitleEnabled: readNamingPref(cfg).enabled});
+      watchTranscriptCompletion(t, run);
+      return;
+    }
+
+    const active = act.stepCount > lastSeenSteps || act.mtimeMs > lastSeenMtimeMs || act.lastStepBusy;
+    if (active) {
+      lastSeenSteps = Math.max(lastSeenSteps, act.stepCount);
+      lastSeenMtimeMs = Math.max(lastSeenMtimeMs, act.mtimeMs);
+      lastActiveAt = now;
+      if (!deferredLogged && now - startedAt >= acceptTimeoutMs) {
+        deferredLogged = true;
+        log(`terminal accept deferred (prior turn active) sid=${t.sessionId.slice(0, 8)}`);
+      }
+      if (now - startedAt < busyGraceMs) return;
+    } else if (now - lastActiveAt < acceptTimeoutMs) {
+      return;
+    }
+
+    clearRunWatchers(run);
     t.pendingMobileRun = null;
+    log(`terminal accept timeout sid=${t.sessionId.slice(0, 8)}`);
     run.error = '终端未确认收到消息，请检查电脑上的输入框和任务状态后再决定是否重发。';
     const msg = fmtFail(t, run);
     if (run.settle(msg) && run.asyncPushed) void sendText(msg).catch(() => {});
@@ -1285,7 +1429,7 @@ function watchTerminalAcceptance(t, run) {
       void sendText(plainText({head: '⚠️ 排队消息未执行', subject: t.label(), body: `${t.queue.length} 条排队消息已取消，请检查后重发。`})).catch(() => {});
       t.queue = [];
     }
-  }, 10_000);
+  }, pollMs);
   run.acceptTimer.unref?.();
 }
 
@@ -1429,6 +1573,7 @@ async function deliverToTarget(t, text, media = [], ack = {media: false}, {async
         const run = makeRun('mobile');
         if (asyncOnly) run.asyncPushed = true;
         t.pendingMobileRun = run;
+        snapshotTranscriptBaseline(t, run);
         await injectText(t.loc, textWithPaths);
         if (!t.firstInput) t.firstInput = stripCtrl(text).slice(0, 80);
         if (!t.customName) triggerAutoNaming(t, text || t.firstInput);
@@ -2982,7 +3127,8 @@ export async function handleHookEvent(body) {
     if (!t || t.pid !== body.pid) return {};
     if (body.error && !t.currentRun && !t.pendingMobileRun) void sendText(plainText({head: '⚠️ 标签页已关闭', subject: t.label(), body: body.error, foot: '发送 `历史会话` 找回会话'})).catch(() => {});
     const run = t.currentRun || t.pendingMobileRun;
-    clearTimeout(run?.acceptTimer);
+    clearRunWatchers(t.pendingMobileRun);
+    clearRunWatchers(t.currentRun);
     cancelPermissions(t);
     updateTargetTabStatus(t, 'idle', {tabTitleEnabled: false});
     t.kind = 'history'; t.loaded = false; t.busy = false; t.bgActive = false;
@@ -3070,8 +3216,10 @@ export async function handleHookEvent(body) {
       writeAcpState();
     }
     t.bgActive = false;
+    clearRunWatchers(t.pendingMobileRun);
+    clearRunWatchers(t.currentRun);
     if (!t.busy) {
-      clearTimeout(t.pendingMobileRun?.acceptTimer);
+      if (t.pendingMobileRun) log(`terminal accepted via PreInvocation sid=${sid.slice(0, 8)}`);
       t.busy = true;
       t.currentRun = t.pendingMobileRun || makeRun('desktop');
       const steps = readSteps(body.transcriptPath || transcriptFile(cfg.agyDataDir, sid));
@@ -3129,7 +3277,8 @@ export async function handleHookEvent(body) {
   if (ev === 'Stop') {
     const cfg = liveConfig();
     const run = t.currentRun || t.pendingMobileRun || makeRun('desktop');
-    clearTimeout(t.pendingMobileRun?.acceptTimer);
+    clearRunWatchers(t.pendingMobileRun);
+    clearRunWatchers(t.currentRun);
     t.pendingMobileRun = null;
     t.busy = false;
     t.currentRun = null;
@@ -3185,6 +3334,8 @@ export async function handleHookEvent(body) {
         nextRun.asyncPushed = true;
         t.pendingMobileRun = nextRun;
         setTimeout(() => {
+          if (t.pendingMobileRun !== nextRun) return;
+          snapshotTranscriptBaseline(t, nextRun);
           injectText(t.loc, next.text).then(() => watchTerminalAcceptance(t, nextRun)).catch((e) => {
             t.pendingMobileRun = null;
             nextRun.error = e.message;
@@ -3215,6 +3366,11 @@ export function isPriorityCommandText(text) {
   const parsed = parseCmd(text);
   return Boolean(parsed && PRIORITY_COMMANDS.has(parsed.cmd));
 }
+export function shouldCoalesceText(text) {
+  const p = parseCmd(text);
+  if (!p) return true;
+  return p.cmd === 'n' || p.cmd === 'nb' || p.cmd === 'steer' || (p.cmd === 'select_num' && Boolean(p.message));
+}
 
 export const transport = new WeComTransport({
   config: CFG,
@@ -3225,6 +3381,7 @@ export const transport = new WeComTransport({
   onCard: (ev) => handleCardCallback(ev),
   isPriorityCard: isPriorityCardEvent,
   isPriorityMessage: isPriorityCommandText,
+  shouldCoalesceText,
   onKickExhausted: (msg) => notifyDesktop('Agy Remote 已断开', msg),
 });
 

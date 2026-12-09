@@ -8,6 +8,19 @@ export const brainDir = (dataDir, id) => path.join(dataDir, 'brain', id);
 export const transcriptCompactFile = (dataDir, id) => path.join(brainDir(dataDir, id), '.system_generated', 'logs', 'transcript.jsonl');
 export const transcriptFile = (dataDir, id) => path.join(brainDir(dataDir, id), '.system_generated', 'logs', 'transcript_full.jsonl');
 
+function resolveFirstExistingFile(candidates) {
+  const seen = new Set();
+  for (const file of candidates) {
+    if (!file || seen.has(file)) continue;
+    seen.add(file);
+    try {
+      const stat = fs.statSync(file);
+      if (stat.isFile()) return {file, stat};
+    } catch {}
+  }
+  return null;
+}
+
 function resolveTranscriptUsageFile(dataDir, id, explicitPath = '') {
   const candidates = [];
   if (explicitPath) {
@@ -21,16 +34,71 @@ function resolveTranscriptUsageFile(dataDir, id, explicitPath = '') {
     candidates.push(transcriptCompactFile(dataDir, id));
     candidates.push(transcriptFile(dataDir, id));
   }
-  const seen = new Set();
-  for (const file of candidates) {
-    if (!file || seen.has(file)) continue;
-    seen.add(file);
-    try {
-      const stat = fs.statSync(file);
-      if (stat.isFile()) return {file, stat};
-    } catch {}
+  return resolveFirstExistingFile(candidates);
+}
+
+/**
+ * 检查 agy transcript 最近活动与新轮次信号，用于判断终端是否仍在执行上一轮或已接收新输入。
+ */
+export function inspectTranscriptActivity(
+  dataDir,
+  id,
+  {transcriptPath = '', baselineSteps = null, now = Date.now(), activeWindowMs = 120_000} = {},
+) {
+  const candidates = [];
+  if (transcriptPath) candidates.push(transcriptPath);
+  if (dataDir && id) {
+    candidates.push(transcriptFile(dataDir, id));
+    candidates.push(transcriptCompactFile(dataDir, id));
   }
-  return null;
+  const hit = resolveFirstExistingFile(candidates);
+  if (!hit) {
+    return {
+      found: false,
+      file: '',
+      stepCount: 0,
+      mtimeMs: 0,
+      lastUserIndex: -1,
+      hasNewUserInput: false,
+      progressed: false,
+      lastStep: null,
+      lastStepBusy: false,
+      isTerminalAnswer: false,
+    };
+  }
+  const steps = readSteps(hit.file);
+  const mtimeMs = hit.stat.mtimeMs;
+  const lastUserIndex = steps.findLastIndex((st) => st?.type === 'USER_INPUT');
+  const hasNewUserInput = baselineSteps != null && steps.slice(baselineSteps).some((st) => st?.type === 'USER_INPUT');
+  const progressed = baselineSteps != null && steps.length > baselineSteps;
+  const lastStep = steps.length ? steps[steps.length - 1] : null;
+  const lastStepBusy = Boolean(lastStep) && mtimeMs > 0 && (now - mtimeMs) <= activeWindowMs && (
+    lastStep.status !== 'DONE'
+    || lastStep.type === 'USER_INPUT'
+    || lastStep.type === 'GENERIC'
+    || lastStep.type === 'SYSTEM_MESSAGE'
+    || (lastStep.type === 'PLANNER_RESPONSE' && Array.isArray(lastStep.tool_calls) && lastStep.tool_calls.length > 0)
+  );
+  const isTerminalAnswer = Boolean(
+    lastStep
+    && lastStep.type === 'PLANNER_RESPONSE'
+    && lastStep.status === 'DONE'
+    && !(Array.isArray(lastStep.tool_calls) && lastStep.tool_calls.length > 0)
+    && typeof lastStep.content === 'string'
+    && lastStep.content.trim().length > 0,
+  );
+  return {
+    found: true,
+    file: hit.file,
+    stepCount: steps.length,
+    mtimeMs,
+    lastUserIndex,
+    hasNewUserInput,
+    progressed,
+    lastStep,
+    lastStepBusy,
+    isTerminalAnswer,
+  };
 }
 
 /**

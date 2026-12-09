@@ -21,6 +21,7 @@ const {
   liveConfig,
   isPriorityCardEvent,
   isPriorityCommandText,
+  shouldCoalesceText,
 } = await import('../daemon/daemon.mjs');
 const {WeComTransport} = await import('../daemon/wecom.mjs');
 const {parseJsonc} = await import('../daemon/config.mjs');
@@ -241,6 +242,88 @@ test('5b. priority stop/status messages and permission cards bypass slow inbound
     await tr.waitIdle();
     await tr.flush();
     assert.ok(delivered.includes('SLOW_DONE'));
+    tr.stop();
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+test('6. WeComTransport coalesces out-of-order forward + note and preserves pendingMedia for steer', async () => {
+  assert.equal(shouldCoalesceText('状态'), false);
+  assert.equal(shouldCoalesceText('插话 补图'), true);
+  assert.equal(shouldCoalesceText('普通消息'), true);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-coalesce-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'welcome.json'), JSON.stringify({key: 'bot_c\nowner_1'}));
+    const calls = [];
+    let downloadDelay = 0;
+    const client = Object.assign(new EventEmitter(), {
+      connect() {},
+      disconnect() {},
+      updateTemplateCard: async () => {},
+      sendMessage: async () => {},
+      downloadFile: async () => {
+        if (downloadDelay > 0) await new Promise((r) => setTimeout(r, downloadDelay));
+        return {buffer: Buffer.from('img-bytes'), filename: 'shot.png'};
+      },
+    });
+    const tr = new WeComTransport({
+      config: {botId: 'bot_c', secret: 'sec_c', ownerUserId: 'owner_1', inboxDir: path.join(dir, 'inbox')},
+      dir,
+      client,
+      textCoalesceMs: 80,
+      mediaTailMs: 40,
+      maxCoalesceMs: 400,
+      isPriorityCard: isPriorityCardEvent,
+      isPriorityMessage: isPriorityCommandText,
+      shouldCoalesceText,
+      onMessage: async (text, files, ack) => {
+        calls.push({text, fileCount: files.length});
+        if (text !== '状态') ack.media = true;
+        return 'ok';
+      },
+      onCard: async () => 'ok',
+    });
+    tr.start();
+    client.emit('authenticated');
+
+    const emit = (msgid, extra) => client.emit('message', {
+      body: {msgid, aibotid: 'bot_c', chattype: 'single', from: {userid: 'owner_1'}, ...extra},
+    });
+
+    // 文先图后乱序
+    emit('t1', {msgtype: 'text', text: {content: '解释图'}});
+    await new Promise((r) => setTimeout(r, 25));
+    emit('i1', {msgtype: 'image', image: {url: 'https://example.test/1', aeskey: 'k1'}});
+    await tr.inbound;
+    assert.deepEqual(calls, [{text: '解释图', fileCount: 1}]);
+
+    // 慢下载不截断
+    calls.length = 0;
+    downloadDelay = 180;
+    emit('t2', {msgtype: 'text', text: {content: '大图'}});
+    await new Promise((r) => setTimeout(r, 20));
+    emit('i2', {msgtype: 'image', image: {url: 'https://example.test/2', aeskey: 'k2'}});
+    await tr.inbound;
+    assert.deepEqual(calls, [{text: '大图', fileCount: 1}]);
+    downloadDelay = 0;
+
+    // 有 pendingMedia 时：状态仍走高优且不消费附件，插话走队列带上附件
+    calls.length = 0;
+    emit('i3', {msgtype: 'image', image: {url: 'https://example.test/3', aeskey: 'k3'}});
+    await tr.inbound;
+    assert.equal(tr.pendingMedia.length, 1);
+
+    emit('st1', {msgtype: 'text', text: {content: '状态'}});
+    await tr.waitIdle();
+    assert.deepEqual(calls, [{text: '状态', fileCount: 0}]);
+    assert.equal(tr.pendingMedia.length, 1);
+
+    emit('steer1', {msgtype: 'text', text: {content: '插话 按图改'}});
+    await tr.waitIdle();
+    assert.deepEqual(calls, [{text: '状态', fileCount: 0}, {text: '插话 按图改', fileCount: 1}]);
+    assert.equal(tr.pendingMedia.length, 0);
     tr.stop();
   } finally {
     fs.rmSync(dir, {recursive: true, force: true});

@@ -6,6 +6,9 @@ import {WSClient} from '@wecom/aibot-node-sdk';
 import {WELCOME_FILE, BIND_FILE, BIND_MAX_FAILURES, RESTART_FILE, RESTART_NOTICE_TTL_MS} from './config.mjs';
 
 export const PENDING_MEDIA_TTL_MS = 5 * 60 * 1000;
+export const TEXT_COALESCE_MS = 600;
+export const MEDIA_TAIL_MS = 300;
+export const MAX_COALESCE_MS = 2000;
 export const KICK_RETRY_DELAYS_MS = [10_000, 30_000];
 export const KICK_STABLE_MS = 60_000;
 
@@ -160,16 +163,22 @@ export class WeComTransport {
     config, dir, onMessage, onCard, onBind = () => {}, log = () => {}, client,
     kickRetryDelays = KICK_RETRY_DELAYS_MS, kickStableMs = KICK_STABLE_MS, onKickExhausted = null,
     isPriorityCard = () => false, isPriorityMessage = () => false,
+    textCoalesceMs = TEXT_COALESCE_MS, mediaTailMs = MEDIA_TAIL_MS, maxCoalesceMs = MAX_COALESCE_MS,
+    shouldCoalesceText = () => true,
   }) {
     this.config = config; this.dir = dir; this.log = log; this.onBind = onBind;
     this.onMessage = onMessage; this.onCard = onCard;
     this.isPriorityCard = isPriorityCard; this.isPriorityMessage = isPriorityMessage;
+    this.textCoalesceMs = textCoalesceMs;
+    this.mediaTailMs = mediaTailMs;
+    this.maxCoalesceMs = maxCoalesceMs;
+    this.shouldCoalesceText = shouldCoalesceText;
     this.kickRetryDelays = Array.isArray(kickRetryDelays) ? kickRetryDelays : [];
     this.kickStableMs = kickStableMs;
     this.onKickExhausted = onKickExhausted;
     this.kickAttempts = 0; this.kickRetryTimer = null; this.kickStableTimer = null;
     this.connected = false; this.reason = '未连接'; this.lastError = ''; this.fatalError = ''; this.working = false;
-    this.sequence = 0; this.closed = false; this.inbound = Promise.resolve(); this.inflightPriority = new Set(); this.pendingMedia = [];
+    this.sequence = 0; this.closed = false; this.inbound = Promise.resolve(); this.inflightPriority = new Set(); this.pendingMedia = []; this.openTextSlot = null;
     this.outDir = path.join(dir, 'outbox'); fs.mkdirSync(this.outDir, {recursive: true, mode: 0o700});
     this.markdownDir = path.join(dir, 'markdown'); fs.mkdirSync(this.markdownDir, {recursive: true, mode: 0o700});
     this.cardsFile = path.join(dir, 'cards.json'); this.cards = new Map();
@@ -372,17 +381,72 @@ export class WeComTransport {
   /** Shutdown: refuse new inbound immediately, keep the socket only to flush replies already queued. */
   drain() {
     this.draining = true;
+    this.openTextSlot?.close();
     clearTimeout(this.kickRetryTimer); this.kickRetryTimer = null;
     clearTimeout(this.kickStableTimer); this.kickStableTimer = null;
     this.markRestartPending();
   }
   stop() {
     this.closed = true;
+    this.openTextSlot?.close();
     clearInterval(this.timer); clearTimeout(this.ackTimer);
     clearTimeout(this.kickRetryTimer); this.kickRetryTimer = null;
     clearTimeout(this.kickStableTimer); this.kickStableTimer = null;
     this.client.disconnect();
     this.connected = false;
+  }
+  createTextSlot() {
+    const transport = this;
+    const slot = {
+      absorbed: [],
+      closed: false,
+      waiting: false,
+      startedAt: 0,
+      timer: null,
+      resolve: null,
+      absorb(prepared, at) {
+        if (this.closed) return;
+        this.absorbed.push({prepared, at});
+        if (!this.waiting) return;
+        clearTimeout(this.timer);
+        const remaining = Math.max(0, transport.maxCoalesceMs - (Date.now() - this.startedAt));
+        const delay = Math.min(transport.mediaTailMs, remaining);
+        if (delay <= 0) {
+          this.close();
+          return;
+        }
+        this.timer = setTimeout(() => this.close(), delay);
+        this.timer.unref?.();
+      },
+      close() {
+        if (this.closed) return;
+        this.closed = true;
+        this.waiting = false;
+        clearTimeout(this.timer);
+        this.timer = null;
+        if (transport.openTextSlot === this) transport.openTextSlot = null;
+        const done = this.resolve;
+        this.resolve = null;
+        done?.();
+      },
+      wait() {
+        if (this.closed) return Promise.resolve();
+        return new Promise(resolve => {
+          this.waiting = true;
+          this.startedAt = Date.now();
+          this.resolve = resolve;
+          const initial = this.absorbed.length ? transport.mediaTailMs : transport.textCoalesceMs;
+          const delay = Math.min(initial, transport.maxCoalesceMs);
+          if (delay <= 0) {
+            this.close();
+            return;
+          }
+          this.timer = setTimeout(() => this.close(), delay);
+          this.timer.unref?.();
+        });
+      },
+    };
+    return slot;
   }
   status() {
     return {
@@ -528,9 +592,14 @@ export class WeComTransport {
         });
         return;
       }
+      this.openTextSlot?.close();
     } else {
       const parts = messageParts(body);
-      if (parts.text && !parts.media.length && !body.quote && this.isPriorityMessage(parts.text)) {
+      if (
+        parts.text && !parts.media.length && !body.quote
+        && this.isPriorityMessage(parts.text)
+        && (!this.pendingMedia.length || !this.shouldCoalesceText(parts.text))
+      ) {
         this.runPriority(async () => {
           const reply = await this.onMessage(parts.text, [], {media: false}, {quote: ''});
           await this.send(reply);
@@ -538,9 +607,23 @@ export class WeComTransport {
         return;
       }
     }
+    const parts = card ? null : messageParts(frame.body);
     // Download immediately: URLs expire in five minutes, command queue can be slow.
     const prepared = card ? null : this.prepare(frame.body).then(value => ({value}), () => ({error: true}));
+    if (!card && !parts.text && parts.media.length && this.openTextSlot && !this.openTextSlot.closed) {
+      this.openTextSlot.absorb(prepared, now);
+      return;
+    }
+    let slot = null;
+    if (!card) {
+      this.openTextSlot?.close();
+      if (parts.text && !parts.media.length && this.textCoalesceMs > 0 && this.shouldCoalesceText(parts.text)) {
+        slot = this.createTextSlot();
+        this.openTextSlot = slot;
+      }
+    }
     this.inbound = this.inbound.then(async () => {
+      if (this.closed) return;
       if (card) {
         const event = cardEvent(frame.body.event);
         const reply = await this.onCard({taskId: event.task_id, optionId: selectedIds(event)[0], optionIds: selectedIds(event), eventKey: event.event_key});
@@ -571,19 +654,51 @@ export class WeComTransport {
         return;
       }
       clearTimeout(this.ackTimer);
+      if (slot) {
+        await slot.wait();
+        if (this.closed) return;
+      }
+      let absorbedMedia = [];
+      if (slot?.absorbed.length) {
+        const absorbedResults = await Promise.all(slot.absorbed.map(item => item.prepared));
+        if (absorbedResults.some(item => item.error)) {
+          for (const item of absorbedResults) {
+            if (!item.error) {
+              for (const m of item.value.media) {
+                try {fs.unlinkSync(m.local);}
+                catch (error) {if (error?.code !== 'ENOENT') this.log('失败批次附件回滚失败，请检查收件目录');}
+              }
+            }
+          }
+          await this.send('附件下载失败，本条消息未投递，请重新发送。');
+          return;
+        }
+        absorbedMedia = absorbedResults.flatMap((item, idx) =>
+          item.value.media.map(m => ({...m, at: slot.absorbed[idx].at})));
+      }
       if (this.ackNotice) {await this.send(this.ackNotice); this.ackNotice = '';}
       if (!text) {
         await this.send([expiryNotice, '暂不支持这类消息，请发送文字、图片、文件或语音。'].filter(Boolean).join('\n')); return;
       }
       if (expiryNotice) await this.send(expiryNotice);
-      const files = [...this.pendingMedia, ...media];
-      if (files.length > MAX_ATTACHMENTS) {await this.send(`一次最多处理 ${MAX_ATTACHMENTS} 个附件，请减少附件后重试。`); return;}
+      const files = [...this.pendingMedia, ...media, ...absorbedMedia];
+      if (files.length > MAX_ATTACHMENTS) {
+        for (const m of absorbedMedia) {
+          try {fs.unlinkSync(m.local);}
+          catch (error) {if (error?.code !== 'ENOENT') this.log('失败批次附件回滚失败，请检查收件目录');}
+        }
+        await this.send(`一次最多处理 ${MAX_ATTACHMENTS} 个附件，请减少附件后重试。`);
+        return;
+      }
       const ack = {media: false};
       // Quoted text is used only to route the reply to the quoted session, never forwarded to agy.
       const quote = body.quote?.msgtype === 'text' ? String(body.quote.text?.content || '') : '';
       const reply = await this.onMessage(text, files, ack, {quote});
       if (ack.media) this.pendingMedia = [];
-      else if (media.length) this.pendingMedia.push(...media.map(item => ({...item, at: now})));
+      else if (media.length || absorbedMedia.length) {
+        this.pendingMedia.push(...media.map(item => ({...item, at: now})), ...absorbedMedia);
+        this.pendingMedia = this.pendingMedia.slice(-MAX_ATTACHMENTS);
+      }
       await this.send(reply);
     }).catch(async () => {this.log('入站处理失败'); await this.send('电脑端处理失败；消息可能未投递，请查询状态后重试。');});
   }
