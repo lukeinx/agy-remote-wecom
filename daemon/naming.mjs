@@ -45,14 +45,55 @@ export function saveTitleEntry(sessionId, title, source = 'auto') {
 }
 
 /**
- * 同步更新 agy 自身的 conversation_summaries.db 与 annotations/<id>.pbtxt，
+ * 读取 agy annotations/<id>.pbtxt 中持久化的 title 字段
+ */
+export function readAnnotationTitle(agyDataDir, sessionId) {
+  if (!agyDataDir || !sessionId) return '';
+  const annFile = path.join(agyDataDir, 'annotations', `${sessionId}.pbtxt`);
+  try {
+    const content = fs.readFileSync(annFile, 'utf8');
+    const m = /^title\s*:\s*"((?:\\.|[^"\\])*)"/m.exec(content);
+    if (!m) return '';
+    return m[1].replace(/\\(["\\])/g, '$1').trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 同步更新 agy 自身的会话标题：
+ * - 若有运行中的 Language Server 凭证，优先调用 ConversationService/UpdateConversation 同步内存与磁盘；
+ * - 同时写回 annotations/<id>.pbtxt 与 conversation_summaries.db 作为兜底，
  * 让 `agy -c`、`/resume` 和 `session/list` 都显示中文标题。
  */
-export function syncSummaryDbTitle(agyDataDir, sessionId, title) {
-  if (!agyDataDir || !sessionId || !title) return;
+export function syncSummaryDbTitle(agyDataDir, sessionId, title, opts = {}) {
+  if (!sessionId || !title) return;
   const cleanTitle = String(title).replace(/[\r\n\0]/g, ' ').trim();
   if (!cleanTitle) return;
 
+  const {
+    lsAddress = '',
+    csrfToken = '',
+    fetchImpl = globalThis.fetch,
+  } = opts && typeof opts === 'object' ? opts : {};
+
+  if (lsAddress && csrfToken && typeof fetchImpl === 'function') {
+    const base = /^https?:\/\//i.test(lsAddress) ? lsAddress : `http://${lsAddress}`;
+    Promise.resolve(
+      fetchImpl(`${base}/product.v1.ConversationService/UpdateConversation`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrfToken,
+        },
+        body: JSON.stringify({conversationId: sessionId, annotations: {title: cleanTitle}}),
+        signal: AbortSignal.timeout(2000),
+      }),
+    ).catch(() => {});
+  }
+
+  if (!agyDataDir) return;
   const annDir = path.join(agyDataDir, 'annotations');
   if (fs.existsSync(annDir)) {
     const annFile = path.join(annDir, `${sessionId}.pbtxt`);
@@ -61,7 +102,7 @@ export function syncSummaryDbTitle(agyDataDir, sessionId, title) {
       let content = '';
       try { content = fs.readFileSync(annFile, 'utf8'); } catch {}
       const next = /^title\s*:/m.test(content)
-        ? content.replace(/^title\s*:\s*".*?"/m, `title:"${escaped}"`)
+        ? content.replace(/^title\s*:\s*"(?:\\.|[^"\\])*"/m, `title:"${escaped}"`)
         : `title:"${escaped}"${content ? `\n${content}` : ''}`;
       fs.writeFileSync(annFile, next, 'utf8');
     } catch {}

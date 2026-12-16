@@ -224,6 +224,8 @@ try {
       pid: sessionPid,
       nonce: process.env.AGY_REMOTE_TAB || '',
       loc,
+      lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS || '',
+      csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN || '',
     }),
     signal: AbortSignal.timeout(timeoutMs),
   });

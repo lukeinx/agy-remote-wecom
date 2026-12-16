@@ -34,6 +34,7 @@ import {brainDir, transcriptFile, resolveTranscriptFile, readSteps, turns, lastA
 import {
   loadTitles,
   saveTitleEntry,
+  readAnnotationTitle,
   syncSummaryDbTitle,
   readNamingPref,
   writeNamingPref,
@@ -327,7 +328,7 @@ function setDefaultDir(d) {
 // ─────────────────────────── 会话模型（Target） ───────────────────────────
 // kind: 'tui'（终端可见会话，由 hook 上报）| 'acp'（后台 ACP 会话）| 'history'（历史项）
 const earlyUpdates = new Map(); // ACP may emit configuration before session/new responds.
-const targets = new Map(); // sessionId -> Target
+export const targets = new Map(); // sessionId -> Target
 const pendingTabs = new Map(); // nonce -> {cwd, msg, media, createdAt, resolve}
 
 const kindOf = (t) => (t.kind === 'tui' ? '终端可见' : t.kind === 'history' ? '历史会话' : '后台会话');
@@ -403,6 +404,8 @@ function makeTarget(sessionId, kind, init = {}) {
     replaying: false,
     pid: init.pid || 0,
     loc: init.loc || {},
+    lsAddress: init.lsAddress || '',
+    csrfToken: init.csrfToken || '',
     lastActivity: init.lastActivity || Date.now(),
     updatedAt: init.updatedAt || Date.now(),
     currentRun: null,
@@ -484,9 +487,33 @@ function saveAcpSessions() {
   saveState({acpSessions});
 }
 
+function detachOtherTuiTargetsOnSameTerminal(activeSid, pid = 0, loc = {}) {
+  const tty = loc?.tty || '';
+  if (!pid && !tty) return false;
+  let changed = false;
+  for (const other of targets.values()) {
+    if (other.sessionId === activeSid || other.kind !== 'tui') continue;
+    if ((pid && other.pid === pid) || (tty && other.loc?.tty === tty)) {
+      if (other.tabTimer) {
+        clearInterval(other.tabTimer);
+        other.tabTimer = null;
+      }
+      other.kind = 'history';
+      other.pid = 0;
+      other.loc = {};
+      other._lastTabTitle = '';
+      if (!other.currentRun) other.busy = false;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function getOrCreateTarget(sessionId, kind, init = {}) {
   let t = targets.get(sessionId);
   const prevKind = t?.kind || '';
+  const prevPid = t?.pid || 0;
+  const prevTty = t?.loc?.tty || '';
   const pid = init.pid || t?.pid || 0;
   const loc = kind === 'tui' && init.loc ? refreshTuiLoc(pid, init.loc) : init.loc;
   if (!t) {
@@ -511,6 +538,11 @@ function getOrCreateTarget(sessionId, kind, init = {}) {
     if (init.transcriptPath) t.transcriptPath = init.transcriptPath;
     if (init.pid) t.pid = init.pid;
     if (loc && Object.values(loc).some(Boolean)) t.loc = {...t.loc, ...loc};
+    if (init.lsAddress) t.lsAddress = init.lsAddress;
+    if (init.csrfToken) t.csrfToken = init.csrfToken;
+    if (kind === 'tui' && (prevKind !== 'tui' || (init.pid && init.pid !== prevPid) || (loc?.tty && loc.tty !== prevTty))) {
+      t._lastTabTitle = '';
+    }
     t.lastActivity = Date.now();
   }
   if (t.kind === 'tui') {
@@ -687,7 +719,21 @@ export function setSessionTitle(t, title, source = 'manual') {
   t.customName = clean;
   t.namingStatus = 'named';
   saveTitleEntry(t.sessionId, clean, source);
-  syncSummaryDbTitle(cfg.agyDataDir, t.sessionId, clean);
+  const lsOpts = {lsAddress: t.lsAddress, csrfToken: t.csrfToken};
+  syncSummaryDbTitle(cfg.agyDataDir, t.sessionId, clean, lsOpts);
+  if (process.env.AGY_REMOTE_NO_LISTEN !== '1') {
+    for (const delayMs of [4000, 12000]) {
+      setTimeout(() => {
+        const curCfg = liveConfig();
+        if (t.customName === clean && readAnnotationTitle(curCfg.agyDataDir, t.sessionId) !== clean) {
+          syncSummaryDbTitle(curCfg.agyDataDir, t.sessionId, clean, {
+            lsAddress: t.lsAddress,
+            csrfToken: t.csrfToken,
+          });
+        }
+      }, delayMs).unref?.();
+    }
+  }
   if (t.kind === 'tui') {
     const enabled = readNamingPref(cfg).enabled;
     updateTargetTabStatus(t, t.runStatus || (t.busy ? 'running' : 'idle'), {tabTitleEnabled: enabled});
@@ -3058,6 +3104,40 @@ export async function handleAttachEvent(body = {}) {
     }
     return {ok: true, action: 'noop'};
   }
+  if (body.syncTab === true && existing?.kind !== 'acp') {
+    const cfg = liveConfig();
+    const resolvedLoc = refreshTuiLoc(pid, loc);
+    detachOtherTuiTargetsOnSameTerminal(sid, pid, resolvedLoc);
+    const t = getOrCreateTarget(sid, 'tui', {
+      cwd: resolveHookCwd(body, existing?.cwd || ''),
+      pid,
+      loc: resolvedLoc,
+      transcriptPath: body.transcriptPath || '',
+      lsAddress: body.lsAddress || '',
+      csrfToken: body.csrfToken || '',
+    });
+    const savedTitle = loadTitles()[sid]?.title || '';
+    if (savedTitle && !t.customName) t.customName = savedTitle;
+    const annTitle = readAnnotationTitle(cfg.agyDataDir, sid);
+    if (!t.customName && !t.name && annTitle) t.name = annTitle;
+    if (t.customName && annTitle !== t.customName) {
+      syncSummaryDbTitle(cfg.agyDataDir, sid, t.customName, {
+        lsAddress: t.lsAddress,
+        csrfToken: t.csrfToken,
+      });
+    }
+    let clearedHandoff = false;
+    if (t.handoffCompleted && totalTokens > 0 && totalTokens > (t.handoffCompleted.snapshotTokens || 0)) {
+      t.handoffCompleted = null;
+      clearedHandoff = true;
+    }
+    t._lastTabTitle = '';
+    refreshTargetContext(t, body.transcriptPath || '');
+    updateTargetTabStatus(t, t.busy ? 'running' : 'idle', {tabTitleEnabled: readNamingPref(cfg).enabled});
+    saveTuiSessions();
+    if (clearedHandoff) writeAcpState();
+    return {ok: true, action: 'attached', title: t.shortTitle()};
+  }
   if (!existing) return {ok: true, action: 'noop', kind: 'none'};
   if (existing.kind === 'tui') {
     if (existing.handoffCompleted && totalTokens > 0 && totalTokens > (existing.handoffCompleted.snapshotTokens || 0)) {
@@ -3097,11 +3177,15 @@ export async function handleAttachEvent(body = {}) {
       return {ok: false, action: 'error', error: e.message};
     }
   }
+  const resolvedLoc = refreshTuiLoc(pid, loc);
+  detachOtherTuiTargetsOnSameTerminal(sid, pid, resolvedLoc);
   const t = getOrCreateTarget(sid, 'tui', {
     cwd: resolveHookCwd(body, existing.cwd),
     pid,
-    loc,
+    loc: resolvedLoc,
     transcriptPath: body.transcriptPath || '',
+    lsAddress: body.lsAddress || '',
+    csrfToken: body.csrfToken || '',
   });
   t.pendingHandoff = null;
   t.handoffCompleted = null;
@@ -3183,13 +3267,17 @@ export async function handleHookEvent(body) {
     handedOffFromAcp = true;
   }
 
+  const hookLoc = refreshTuiLoc(body.pid || 0, body.loc || {});
+  if (hookLoc?.tty) detachOtherTuiTargetsOnSameTerminal(sid, body.pid || 0, hookLoc);
   const t = getOrCreateTarget(sid, 'tui', {
     cwd,
     model,
     firstInput: input,
     pid: body.pid || 0,
-    loc: body.loc || {},
+    loc: hookLoc,
     transcriptPath: body.transcriptPath || '',
+    lsAddress: body.lsAddress || '',
+    csrfToken: body.csrfToken || '',
   });
   if (handedOffFromAcp) writeAcpState();
   refreshTargetContext(t, body.transcriptPath || '');
@@ -3204,6 +3292,12 @@ export async function handleHookEvent(body) {
     const cfg = liveConfig();
     log(`hook SessionStart id=${sid.slice(0, 8)} cwd=${tildeDir(cwd)} tty=${t.loc?.tty || '-'}`);
     if (input && !t.customName) triggerAutoNaming(t, input);
+    if (t.customName && readAnnotationTitle(cfg.agyDataDir, sid) !== t.customName) {
+      syncSummaryDbTitle(cfg.agyDataDir, sid, t.customName, {
+        lsAddress: t.lsAddress,
+        csrfToken: t.csrfToken,
+      });
+    }
     updateTargetTabStatus(t, t.busy ? 'running' : t.runStatus || 'idle', {tabTitleEnabled: readNamingPref(cfg).enabled});
     return {};
   }
@@ -3298,8 +3392,12 @@ export async function handleHookEvent(body) {
     if (errored) run.error = body.error || termReason;
     updateTargetTabStatus(t, canceled ? 'idle' : errored ? 'error' : stillRunningBg ? 'running' : 'done', {tabTitleEnabled: readNamingPref(cfg).enabled});
     if (t.customName) {
-      syncSummaryDbTitle(cfg.agyDataDir, sid, t.customName);
-      setTimeout(() => syncSummaryDbTitle(liveConfig().agyDataDir, sid, t.customName), 1500).unref?.();
+      const lsOpts = {lsAddress: t.lsAddress, csrfToken: t.csrfToken};
+      syncSummaryDbTitle(cfg.agyDataDir, sid, t.customName, lsOpts);
+      setTimeout(() => syncSummaryDbTitle(liveConfig().agyDataDir, sid, t.customName, {
+        lsAddress: t.lsAddress,
+        csrfToken: t.csrfToken,
+      }), 1500).unref?.();
     }
 
     cancelPermissions(t);
