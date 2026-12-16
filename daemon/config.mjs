@@ -3,7 +3,23 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-export const RUN_DIR = process.env.AGY_REMOTE_HOME || path.join(os.homedir(), '.config', 'agy-remote-wecom');
+export const DEFAULT_RUN_DIR = path.join(os.homedir(), '.config', 'agy-remote-wecom');
+export const RUN_DIR = process.env.AGY_REMOTE_HOME?.trim() || DEFAULT_RUN_DIR;
+
+/**
+ * 解析 agy 数据目录默认值：只有当 AGY_REMOTE_HOME 指向非默认隔离目录（如测试/多实例）时
+ * 才把数据隔离到 `<runDir>/agy-data`；LaunchAgent/systemd 传入默认运行目录时仍用 `~/.gemini/antigravity-cli`。
+ */
+export function defaultAgyDataDir({env = process.env, home = os.homedir(), runDir} = {}) {
+  const defaultRunDir = path.join(home, '.config', 'agy-remote-wecom');
+  const rawEnvHome = typeof env?.AGY_REMOTE_HOME === 'string' ? env.AGY_REMOTE_HOME.trim() : '';
+  const effectiveRunDir = runDir || rawEnvHome || defaultRunDir;
+  const isIsolatedRunDir = Boolean(rawEnvHome)
+    && path.resolve(rawEnvHome) !== path.resolve(defaultRunDir);
+  return isIsolatedRunDir
+    ? path.join(effectiveRunDir, 'agy-data')
+    : path.join(home, '.gemini', 'antigravity-cli');
+}
 export const CONFIG_FILE = path.join(RUN_DIR, 'config.json');
 export const WELCOME_FILE = 'welcome.json'; // 已发送主动欢迎的标记
 export const RESTART_FILE = 'restart.json'; // 待通知的重启标记：优雅退出前写入，下次连上后消费一次
@@ -48,9 +64,7 @@ export const DEFAULTS = {
   agyBin: 'agy',
   acpProcessPerSession: true,
   inboxDir: path.join(RUN_DIR, 'inbox'),
-  agyDataDir: process.env.AGY_REMOTE_HOME
-    ? path.join(RUN_DIR, 'agy-data')
-    : path.join(os.homedir(), '.gemini', 'antigravity-cli'),
+  agyDataDir: defaultAgyDataDir(),
   idleCloseMs: 6 * 3600 * 1000,
   nameWaitMs: 5000,
   // 兼容旧字段

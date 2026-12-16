@@ -13,7 +13,7 @@ process.env.AGY_REMOTE_NO_LISTEN = '1';
 
 const {parseCmd, plainText, handleCommand, handleHookEvent, setSessionTitle, triggerAutoNaming} = await import('../daemon/daemon.mjs');
 const {WeComTransport} = await import('../daemon/wecom.mjs');
-const {loadConfig, saveConfig, createBindCode, ensureDefaultConfigFile, isToolAutoAllowedByAgy, BIND_FILE} = await import('../daemon/config.mjs');
+const {loadConfig, saveConfig, createBindCode, ensureDefaultConfigFile, isToolAutoAllowedByAgy, defaultAgyDataDir, BIND_FILE} = await import('../daemon/config.mjs');
 const {saveAliases, loadAliases} = await import('../daemon/aliases.mjs');
 const {formatTabTitle, cleanGeneratedTitle, readNamingPref, writeNamingPref, loadTitles, requestChineseTitle, resolveApiModelId} = await import('../daemon/naming.mjs');
 
@@ -301,4 +301,63 @@ test('restart waits for slow WeCom sendMessage ACK so new daemon does not replay
   assert.equal(sent.filter((m) => m.includes('正在重启 Agy Remote 服务')).length, 1, 'restarting notice must not be sent twice');
   assert.equal(sent.filter((m) => m.includes('Agy Remote 已重启')).length, 1, 'restarted notice should be sent once');
   fs.rmSync(dir, {recursive: true, force: true});
+});
+
+test('defaultAgyDataDir uses ~/.gemini/antigravity-cli when AGY_REMOTE_HOME is unset or equals default runDir', () => {
+  const fakeHome = path.join(os.tmpdir(), 'agy-fake-home');
+  const defaultRunDir = path.join(fakeHome, '.config', 'agy-remote-wecom');
+  const expectedDefault = path.join(fakeHome, '.gemini', 'antigravity-cli');
+
+  assert.equal(defaultAgyDataDir({env: {}, home: fakeHome}), expectedDefault);
+  assert.equal(defaultAgyDataDir({env: {AGY_REMOTE_HOME: defaultRunDir}, home: fakeHome}), expectedDefault);
+  assert.equal(defaultAgyDataDir({env: {AGY_REMOTE_HOME: defaultRunDir + path.sep}, home: fakeHome}), expectedDefault);
+
+  const isolatedRunDir = path.join(os.tmpdir(), 'agy-isolated-run');
+  assert.equal(
+    defaultAgyDataDir({env: {AGY_REMOTE_HOME: isolatedRunDir}, home: fakeHome}),
+    path.join(isolatedRunDir, 'agy-data'),
+  );
+});
+
+test('plugin/hook.mjs reads ~/.gemini/antigravity-cli/settings.json when AGY_REMOTE_HOME equals default runDir', async () => {
+  const http = await import('node:http');
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hook-fakehome-'));
+  const defaultRunDir = path.join(fakeHome, '.config', 'agy-remote-wecom');
+  const agyDir = path.join(fakeHome, '.gemini', 'antigravity-cli');
+  const received = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (d) => (raw += d));
+    req.on('end', () => {
+      received.push(JSON.parse(raw));
+      res.writeHead(200, {'content-type': 'application/json'});
+      res.end(JSON.stringify({decision: 'deny', reason: 'unexpected-daemon-hit'}));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    fs.mkdirSync(defaultRunDir, {recursive: true});
+    fs.mkdirSync(agyDir, {recursive: true});
+    fs.writeFileSync(path.join(defaultRunDir, 'config.json'), JSON.stringify({
+      botId: 'b', secret: 's', localPort: server.address().port, remoteConfirm: 'ask',
+    }));
+    fs.writeFileSync(path.join(defaultRunDir, '.token'), 'tok-default');
+    fs.writeFileSync(path.join(agyDir, 'settings.json'), JSON.stringify({toolPermission: 'always-proceed'}));
+
+    const hookPath = path.resolve('plugin/hook.mjs');
+    const out = JSON.parse(execFileSync(process.execPath, [hookPath], {
+      input: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-default-rundir',
+        toolCall: {name: 'run_command', args: {CommandLine: 'ls'}},
+      }),
+      env: {...process.env, HOME: fakeHome, AGY_REMOTE_HOME: defaultRunDir, AGY_REMOTE_ACP: ''},
+      encoding: 'utf8',
+    }));
+    assert.deepEqual(out, {decision: 'ask'});
+    assert.equal(received.length, 0);
+  } finally {
+    server.close();
+    fs.rmSync(fakeHome, {recursive: true, force: true});
+  }
 });

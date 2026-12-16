@@ -30,7 +30,7 @@ import {
 } from './models.mjs';
 import {fetchCliUsage, formatUsageBody, formatUsageClock} from './usage.mjs';
 import {processContext} from '../plugin/context.mjs';
-import {brainDir, transcriptFile, readSteps, turns, lastAnswer, artifacts, readContextUsage, inspectTranscriptActivity} from './transcript.mjs';
+import {brainDir, transcriptFile, resolveTranscriptFile, readSteps, turns, lastAnswer, artifacts, readContextUsage, inspectTranscriptActivity} from './transcript.mjs';
 import {
   loadTitles,
   saveTitleEntry,
@@ -1263,7 +1263,7 @@ function contextFullLabel(t) {
 
 function scanTargetArtifacts(t) {
   const dataDir = liveConfig().agyDataDir;
-  const steps = readSteps(transcriptFile(dataDir, t.sessionId));
+  const steps = readSteps(resolveTranscriptFile(dataDir, t.sessionId, {transcriptPath: t.transcriptPath}));
   return artifacts(steps, {artifactDir: brainDir(dataDir, t.sessionId)});
 }
 function artHint(t) {
@@ -1494,7 +1494,7 @@ function startAcpRun(t, text, media = [], operation = null) {
   (async () => {
     try {
       await ensureAcpSession(t);
-      run.startStepCount = readSteps(transcriptFile(liveConfig().agyDataDir, t.sessionId)).length;
+      run.startStepCount = readSteps(resolveTranscriptFile(liveConfig().agyDataDir, t.sessionId, {transcriptPath: t.transcriptPath})).length;
       const res = await acp.call('session/prompt', {
         sessionId: t.sessionId,
         prompt: promptContent,
@@ -1505,7 +1505,7 @@ function startAcpRun(t, text, media = [], operation = null) {
         t.usedTokensKnown = true;
         syncModelContextWindow(t);
       }
-      const steps = readSteps(transcriptFile(liveConfig().agyDataDir, t.sessionId));
+      const steps = readSteps(resolveTranscriptFile(liveConfig().agyDataDir, t.sessionId, {transcriptPath: t.transcriptPath}));
       const last = lastAnswer(steps.slice(run.startStepCount));
       const answer = (run.chunks.join('') || last?.answer || '').trim();
       run.stopped = res?.stopReason === 'cancelled';
@@ -2192,7 +2192,7 @@ function buildDirCard(arg = '') {
 
 function buildRecap(t) {
   if (!t) return NO_BIND();
-  const steps = readSteps(transcriptFile(liveConfig().agyDataDir, t.sessionId));
+  const steps = readSteps(resolveTranscriptFile(liveConfig().agyDataDir, t.sessionId, {transcriptPath: t.transcriptPath}));
   const active = t.currentRun || t.pendingMobileRun;
   const allTurns = turns(t.busy && active ? steps.slice(0, active.startStepCount) : steps);
   if (!allTurns.length) {
@@ -2536,7 +2536,7 @@ async function handleNameCommand(arg = '', t = currentTarget()) {
     });
   }
   if (val === 'auto') {
-    const prompt = t.firstInput || lastAnswer(readSteps(transcriptFile(liveConfig().agyDataDir, t.sessionId)))?.question || '';
+    const prompt = t.firstInput || lastAnswer(readSteps(resolveTranscriptFile(liveConfig().agyDataDir, t.sessionId, {transcriptPath: t.transcriptPath})))?.question || '';
     if (!prompt) {
       return plainText({head: '⚠️ 无法自动命名', subject: t.label(), body: '还没有可用于命名的首条用户文本，请直接发送 `命名 新名称`。'});
     }
@@ -3222,7 +3222,7 @@ export async function handleHookEvent(body) {
       if (t.pendingMobileRun) log(`terminal accepted via PreInvocation sid=${sid.slice(0, 8)}`);
       t.busy = true;
       t.currentRun = t.pendingMobileRun || makeRun('desktop');
-      const steps = readSteps(body.transcriptPath || transcriptFile(cfg.agyDataDir, sid));
+      const steps = readSteps(resolveTranscriptFile(cfg.agyDataDir, sid, {transcriptPath: body.transcriptPath || t.transcriptPath}));
       const lastUser = steps.findLastIndex((st) => st.type === 'USER_INPUT');
       t.currentRun.startStepCount = lastUser >= 0 ? lastUser : steps.length;
       t.pendingMobileRun = null;
@@ -3283,7 +3283,7 @@ export async function handleHookEvent(body) {
     t.busy = false;
     t.currentRun = null;
 
-    const steps = readSteps(body.transcriptPath || transcriptFile(cfg.agyDataDir, sid));
+    const steps = readSteps(resolveTranscriptFile(cfg.agyDataDir, sid, {transcriptPath: body.transcriptPath || t.transcriptPath}));
     const last = lastAnswer(steps);
     if (last?.question && !t.firstInput) t.firstInput = clip(last.question, 80);
     refreshTargetContext(t, body.transcriptPath || '');

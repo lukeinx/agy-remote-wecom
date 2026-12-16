@@ -12,7 +12,7 @@ fs.writeFileSync(path.join(home, 'naming.json'), JSON.stringify({enabled: false,
 const {handleCommand, handleHookEvent, handleCardCallback, buildLsCard, acp, transport} = await import('../daemon/daemon.mjs');
 const {writeNamingPref} = await import('../daemon/naming.mjs');
 writeNamingPref({enabled: false, model: '', source: 'off'});
-const {transcriptFile} = await import('../daemon/transcript.mjs');
+const {transcriptFile, transcriptCompactFile} = await import('../daemon/transcript.mjs');
 const sent = [];
 transport.send = async (msg) => {sent.push(msg);};
 const calls = [];
@@ -244,6 +244,50 @@ test('a push arriving after creating a session still guards against misrouting w
   assert.equal(prompt?.sessionId, newId);
   prompt.resolve({stopReason: 'end_turn'});
   await delivered;
+});
+
+test('recap uses target transcriptPath outside agyDataDir and falls back to compact transcript.jsonl', async () => {
+  const externalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ext-transcript-'));
+  try {
+    const extTranscript = path.join(externalDir, 'transcript_full.jsonl');
+    fs.writeFileSync(extTranscript, [
+      {type: 'USER_INPUT', content: '<USER_REQUEST>\n照片转3D打印怎么做\n</USER_REQUEST>'},
+      {type: 'PLANNER_RESPONSE', content: '先按目标形态选路线。'},
+    ].map((s) => JSON.stringify(s)).join('\n') + '\n');
+
+    await handleHookEvent({
+      conversationId: 'ext-recap-1',
+      hookEventName: 'SessionStart',
+      cwd: home,
+      pid: process.pid,
+      transcriptPath: extTranscript,
+    });
+    buildLsCard([{sessionId: 'ext-recap-1', label: () => 'ext-recap-1'}]);
+    await handleCommand('select 1');
+    const extRecap = await handleCommand('recap');
+    assert.match(extRecap, /照片转3D打印怎么做/);
+    assert.match(extRecap, /先按目标形态选路线/);
+
+    const compactFile = transcriptCompactFile(home, 'compact-recap-1');
+    fs.mkdirSync(path.dirname(compactFile), {recursive: true});
+    fs.writeFileSync(compactFile, [
+      {type: 'USER_INPUT', content: '压缩版问题'},
+      {type: 'PLANNER_RESPONSE', content: '压缩版回答'},
+    ].map((s) => JSON.stringify(s)).join('\n') + '\n');
+    await handleHookEvent({
+      conversationId: 'compact-recap-1',
+      hookEventName: 'SessionStart',
+      cwd: home,
+      pid: process.pid,
+    });
+    buildLsCard([{sessionId: 'compact-recap-1', label: () => 'compact-recap-1'}]);
+    await handleCommand('select 1');
+    const compactRecap = await handleCommand('recap');
+    assert.match(compactRecap, /压缩版问题/);
+    assert.match(compactRecap, /压缩版回答/);
+  } finally {
+    fs.rmSync(externalDir, {recursive: true, force: true});
+  }
 });
 
 test.after(() => fs.rmSync(home, {recursive: true, force: true}));

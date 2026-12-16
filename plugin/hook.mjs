@@ -40,7 +40,10 @@ if (process.env.AGY_REMOTE_ACP === '1') {
   process.exit(0);
 }
 
-const runDir = process.env.AGY_REMOTE_HOME || path.join(os.homedir(), '.config', 'agy-remote-wecom');
+const defaultRunDir = path.join(os.homedir(), '.config', 'agy-remote-wecom');
+const rawEnvHome = typeof process.env.AGY_REMOTE_HOME === 'string' ? process.env.AGY_REMOTE_HOME.trim() : '';
+const runDir = rawEnvHome || defaultRunDir;
+const isIsolatedRunDir = Boolean(rawEnvHome) && path.resolve(rawEnvHome) !== path.resolve(defaultRunDir);
 const cfgPath = path.join(runDir, 'config.json');
 
 function parseJsonc(text) {
@@ -117,7 +120,7 @@ function readLocalConfig() {
 
 function isAutoAllowedByAgy(cfg = {}, toolCall = {}) {
   if (cfg.remoteConfirm === 'allow') return true;
-  const agyDataDir = cfg.agyDataDir || (process.env.AGY_REMOTE_HOME ? path.join(runDir, 'agy-data') : path.join(os.homedir(), '.gemini', 'antigravity-cli'));
+  const agyDataDir = cfg.agyDataDir || (isIsolatedRunDir ? path.join(runDir, 'agy-data') : path.join(os.homedir(), '.gemini', 'antigravity-cli'));
   let settings = {};
   try { settings = JSON.parse(fs.readFileSync(path.join(agyDataDir, 'settings.json'), 'utf8')); } catch { return false; }
   if (settings.toolPermission === 'always-proceed') return true;

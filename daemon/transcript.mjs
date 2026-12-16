@@ -8,6 +8,16 @@ export const brainDir = (dataDir, id) => path.join(dataDir, 'brain', id);
 export const transcriptCompactFile = (dataDir, id) => path.join(brainDir(dataDir, id), '.system_generated', 'logs', 'transcript.jsonl');
 export const transcriptFile = (dataDir, id) => path.join(brainDir(dataDir, id), '.system_generated', 'logs', 'transcript_full.jsonl');
 
+export function resolveTranscriptFile(dataDir, id, {transcriptPath = ''} = {}) {
+  const candidates = [];
+  if (transcriptPath) candidates.push(transcriptPath);
+  if (dataDir && id) {
+    candidates.push(transcriptFile(dataDir, id));
+    candidates.push(transcriptCompactFile(dataDir, id));
+  }
+  return resolveFirstExistingFile(candidates)?.file || transcriptPath || (dataDir && id ? transcriptFile(dataDir, id) : '');
+}
+
 function resolveFirstExistingFile(candidates) {
   const seen = new Set();
   for (const file of candidates) {
