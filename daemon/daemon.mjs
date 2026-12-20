@@ -30,7 +30,7 @@ import {
 } from './models.mjs';
 import {fetchCliUsage, formatUsageBody, formatUsageClock} from './usage.mjs';
 import {processContext} from '../plugin/context.mjs';
-import {brainDir, transcriptFile, resolveTranscriptFile, readSteps, turns, lastAnswer, artifacts, readContextUsage, inspectTranscriptActivity} from './transcript.mjs';
+import {brainDir, transcriptFile, resolveTranscriptFile, readSteps, turns, lastAnswer, artifacts, readContextUsage, inspectTranscriptActivity, isSubagentSession} from './transcript.mjs';
 import {
   loadTitles,
   saveTitleEntry,
@@ -509,6 +509,55 @@ function detachOtherTuiTargetsOnSameTerminal(activeSid, pid = 0, loc = {}) {
   return changed;
 }
 
+const knownSubagentIds = new Set();
+
+function collectCandidateParentIds(sid, {pid = 0, loc = {}} = {}) {
+  const sameTerminal = [];
+  const others = [];
+  const tty = loc?.tty || '';
+  for (const t of targets.values()) {
+    if (!t?.sessionId || t.sessionId === sid) continue;
+    if ((pid && t.pid === pid) || (tty && t.loc?.tty === tty)) sameTerminal.push(t.sessionId);
+    else others.push(t.sessionId);
+  }
+  return [...sameTerminal, ...others];
+}
+
+function detectSubagentSession(sid, {transcriptPath = '', pid = 0, loc = {}, allowBrainScan = true} = {}) {
+  if (!sid) return false;
+  if (knownSubagentIds.has(sid)) return true;
+  const candidateParentIds = collectCandidateParentIds(sid, {pid, loc});
+  const hit = isSubagentSession(liveConfig().agyDataDir, sid, {
+    transcriptPath,
+    candidateParentIds,
+    scanBrain: allowBrainScan,
+  });
+  if (hit) knownSubagentIds.add(sid);
+  return hit;
+}
+
+function purgeSubagentTarget(sid) {
+  const t = targets.get(sid);
+  if (!t) return false;
+  if (t.tabTimer) {
+    clearInterval(t.tabTimer);
+    t.tabTimer = null;
+  }
+  clearRunWatchers(t.pendingMobileRun);
+  clearRunWatchers(t.currentRun);
+  t.pendingMobileRun = null;
+  t.currentRun = null;
+  t.busy = false;
+  cancelPermissions(t);
+  targets.delete(sid);
+  if (currentSessionId === sid) {
+    currentSessionId = '';
+    saveState({currentSessionId: ''});
+  }
+  saveTuiSessions();
+  return true;
+}
+
 function getOrCreateTarget(sessionId, kind, init = {}) {
   let t = targets.get(sessionId);
   const prevKind = t?.kind || '';
@@ -556,11 +605,17 @@ function getOrCreateTarget(sessionId, kind, init = {}) {
 
 {
   const savedState = loadState();
+  let prunedSubagents = false;
   for (const s of savedState.tuiSessions || []) {
     if (!s?.sessionId || !s.pid || !pidAlive(s.pid)) continue;
+    if (!s.customName && !s.firstInput && detectSubagentSession(s.sessionId, {transcriptPath: s.transcriptPath || '', pid: s.pid, loc: s.loc || {}, allowBrainScan: true})) {
+      prunedSubagents = true;
+      continue;
+    }
     const loc = refreshTuiLoc(s.pid, s.loc || {});
     targets.set(s.sessionId, makeTarget(s.sessionId, 'tui', {...s, loc}));
   }
+  if (prunedSubagents) saveTuiSessions();
   const now = Date.now();
   for (const s of savedState.acpSessions || []) {
     if (!s?.sessionId || targets.has(s.sessionId)) continue;
@@ -1697,7 +1752,7 @@ async function buildRows({find = '', timeoutMs = 20_000} = {}) {
   const list = await fetchAcpSessions({timeoutMs});
   const savedTitles = loadTitles();
   for (const s of list) {
-    if (!s.sessionId) continue;
+    if (!s.sessionId || knownSubagentIds.has(s.sessionId)) continue;
     const existing = targets.get(s.sessionId);
     const updatedMs = s.updatedAt ? Date.parse(s.updatedAt) || Date.now() : Date.now();
     const customName = savedTitles[s.sessionId]?.title || '';
@@ -2267,7 +2322,7 @@ async function sendArtifacts(picks) {
 async function handleArtifacts(t) {
   if (!t) return NO_BIND();
   const list = scanTargetArtifacts(t);
-  if (!list.length) return plainText({head: '📎 暂无产物', subject: t.label(), body: '本会话还没有生成 HTML / 文档类文件。', foot: '支持：html md pdf docx xlsx pptx png svg'});
+  if (!list.length) return plainText({head: '📎 暂无产物', subject: t.label(), body: '本会话还没有生成可发送的文档、图片或音视频产物。', foot: '支持：文档/表格、图片(png/jpg/webp/gif/svg)、音视频(mp4/mp3等)、zip/3D'});
   if (list.length <= 3) return sendArtifacts(list);
   const rows = list.slice(0, VOTE_OPT_MAX);
   return cardBlock({card_type: 'vote_interaction', title: '📎 会话产物',
@@ -3229,6 +3284,18 @@ export async function handleHookEvent(body) {
     t.queue = [];
     t.steers = [];
     return {};
+  }
+
+  const mayBeSubagent = knownSubagentIds.has(sid)
+    || (!input && (!existing || (existing.kind === 'tui' && !existing.firstInput && !existing.customName)));
+  if (mayBeSubagent && detectSubagentSession(sid, {
+    transcriptPath: body.transcriptPath || existing?.transcriptPath || '',
+    pid: body.pid || 0,
+    loc: body.loc || {},
+    allowBrainScan: true,
+  })) {
+    purgeSubagentTarget(sid);
+    return ev === 'PreToolUse' ? {decision: 'ask'} : {};
   }
 
   let handedOffFromAcp = false;

@@ -49,6 +49,96 @@ test('transcript parsing extracts user request, turns, and artifacts', () => {
   fs.rmSync(tmp, {recursive: true, force: true});
 });
 
+test('artifacts expand media/archive formats while preventing read-only, input, old, and scratch false positives', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-art-fp-'));
+  const artDir = path.join(tmp, 'brain');
+  const outDir = path.join(tmp, 'exports');
+  const scratchDir = path.join(tmp, 'scratch');
+  const nmDir = path.join(tmp, 'node_modules', 'pkg');
+  for (const d of [artDir, outDir, scratchDir, nmDir]) fs.mkdirSync(d, {recursive: true});
+
+  const now = Date.now();
+  const sessionStartIso = new Date(now - 2000).toISOString();
+  const oldTime = new Date(now - 3600_000);
+
+  // Valid newly generated artifacts
+  const outJpg = path.join(outDir, 'final-photo.jpg');
+  const outMp4 = path.join(outDir, 'demo-clip.mp4');
+  const outCsv = path.join(outDir, 'summary.csv');
+  const brainWebp = path.join(artDir, 'render.webp');
+  fs.writeFileSync(outJpg, 'jpg-bytes');
+  fs.writeFileSync(outMp4, 'mp4-bytes');
+  fs.writeFileSync(outCsv, 'a,b\n1,2\n');
+  fs.writeFileSync(brainWebp, 'webp-bytes');
+
+  // False-positive traps:
+  const readOnlyPdf = path.join(outDir, 'spec-read-only.pdf');
+  const userInputJpg = path.join(outDir, 'user-upload.jpg');
+  const oldInspectedZip = path.join(outDir, 'old-archive.zip');
+  const scratchJpg = path.join(scratchDir, 'debug-crop.jpg');
+  const nmMd = path.join(nmDir, 'README.md');
+  const configJson = path.join(outDir, 'config.json');
+  const emptyPng = path.join(outDir, 'empty.png');
+  for (const f of [readOnlyPdf, userInputJpg, oldInspectedZip, scratchJpg, nmMd, configJson]) {
+    fs.writeFileSync(f, 'non-empty');
+  }
+  fs.writeFileSync(emptyPng, '');
+  fs.utimesSync(oldInspectedZip, oldTime, oldTime);
+
+  const steps = [
+    {
+      step_index: 0,
+      type: 'USER_INPUT',
+      created_at: sessionStartIso,
+      content: `<USER_REQUEST>帮我修图 ${userInputJpg}</USER_REQUEST>`,
+      media: [{mime_type: 'image/jpeg', uri: userInputJpg}],
+    },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: sessionStartIso,
+      content: '',
+      tool_calls: [
+        {name: 'read_file', args: {Path: readOnlyPdf}},
+        {name: 'read_file', args: {Path: nmMd}},
+      ],
+    },
+    {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      created_at: new Date(now).toISOString(),
+      content: '',
+      tool_calls: [
+        {
+          name: 'run_command',
+          args: {CommandLine: `python3 edit.py ${userInputJpg} ${oldInspectedZip} ${scratchJpg} && touch ${outJpg} ${outMp4} ${configJson} ${emptyPng}`},
+        },
+        {name: 'write_file', args: {Path: outCsv, Content: 'a,b\n1,2\n'}},
+      ],
+    },
+    {
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      created_at: new Date(now).toISOString(),
+      content: [
+        `成片：[final-photo.jpg](file://${outJpg})`,
+        `视频：[demo-clip.mp4](file://${outMp4})`,
+        `读取参考：[spec-read-only.pdf](file://${readOnlyPdf})`,
+        `原图：[user-upload.jpg](file://${userInputJpg})`,
+        `旧包：[old-archive.zip](file://${oldInspectedZip})`,
+        `中间图：[debug-crop.jpg](file://${scratchJpg})`,
+        `配置：[config.json](file://${configJson})`,
+        `空图：[empty.png](file://${emptyPng})`,
+      ].join('\n'),
+    },
+  ];
+
+  const arts = artifacts(steps, {artifactDir: artDir, home: tmp});
+  const names = arts.map((a) => a.name).sort();
+  assert.deepEqual(names, ['demo-clip.mp4', 'final-photo.jpg', 'render.webp', 'summary.csv']);
+  fs.rmSync(tmp, {recursive: true, force: true});
+});
+
 test('AcpClient handles initialize, session/update, and session/request_permission', async () => {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
