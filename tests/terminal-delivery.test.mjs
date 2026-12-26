@@ -138,3 +138,22 @@ test('silent terminal with no hook and no transcript activity reports unconfirme
 });
 
 test.after(() => fs.rmSync(home, {recursive: true, force: true}));
+
+test('transcript activity cache handles partial UTF-8, append, rewrite and truncate', async () => {
+  const {inspectTranscriptActivity} = await import('../daemon/transcript.mjs');
+  const transcriptPath = path.join(home, 'activity.jsonl');
+  const cache = {};
+  const read = () => inspectTranscriptActivity(home, 'test', {transcriptPath, cache, baselineSteps: 0});
+  const user = JSON.stringify({type:'USER_INPUT', content:'输入'}) + '\n';
+  const answer = Buffer.from(JSON.stringify({type:'PLANNER_RESPONSE', status:'DONE', content:'结论'}));
+  fs.writeFileSync(transcriptPath, user);
+  fs.appendFileSync(transcriptPath, answer.subarray(0,-4));
+  assert.equal(read().stepCount, 1);
+  fs.appendFileSync(transcriptPath, answer.subarray(-4));
+  assert.equal(read().isTerminalAnswer, true);
+  assert.equal(read().stepCount, 2);
+  fs.writeFileSync(transcriptPath, JSON.stringify({type:'SYSTEM_MESSAGE',content:'x'.repeat(220)}) + '\n');
+  assert.equal(read().hasNewUserInput, false);
+  fs.truncateSync(transcriptPath);
+  assert.equal(read().stepCount, 0);
+});

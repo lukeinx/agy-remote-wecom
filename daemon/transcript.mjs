@@ -53,7 +53,7 @@ function resolveTranscriptUsageFile(dataDir, id, explicitPath = '') {
 export function inspectTranscriptActivity(
   dataDir,
   id,
-  {transcriptPath = '', baselineSteps = null, now = Date.now(), activeWindowMs = 120_000} = {},
+  {transcriptPath = '', baselineSteps = null, cache = null, now = Date.now(), activeWindowMs = 120_000} = {},
 ) {
   const candidates = [];
   if (transcriptPath) candidates.push(transcriptPath);
@@ -76,7 +76,7 @@ export function inspectTranscriptActivity(
       isTerminalAnswer: false,
     };
   }
-  const steps = readSteps(hit.file);
+  const steps = cache ? activitySteps(hit, cache) : readSteps(hit.file);
   const mtimeMs = hit.stat.mtimeMs;
   const lastUserIndex = steps.findLastIndex((st) => st?.type === 'USER_INPUT');
   const hasNewUserInput = baselineSteps != null && steps.slice(baselineSteps).some((st) => st?.type === 'USER_INPUT');
@@ -112,6 +112,92 @@ export function inspectTranscriptActivity(
 }
 
 /**
+ * 检查 agy transcript 中仍在运行的后台任务，并区分「后台任务等待中（模型已回复但任务未结束）」与「模型执行中」。
+ * 即使桌面端在 PreInvocation 前已追加新的 USER_INPUT，仍按「活跃任务之后是否出现终态 PLANNER_RESPONSE」判定。
+ */
+export function inspectBackgroundTasks(dataDir, id, {transcriptPath = '', cache = null} = {}) {
+  const empty = {
+    found: false,
+    activeTaskCount: 0,
+    waitingForBgTasks: false,
+    taskIds: [],
+    lastTaskDesc: '',
+  };
+  const candidates = [];
+  if (transcriptPath) candidates.push(transcriptPath);
+  if (dataDir && id) {
+    candidates.push(transcriptFile(dataDir, id));
+    candidates.push(transcriptCompactFile(dataDir, id));
+  }
+  const hit = resolveFirstExistingFile(candidates);
+  if (!hit) return empty;
+  const statKey = `${hit.file}:${hit.stat.mtimeMs}:${hit.stat.size}`;
+  if (cache && cache.statKey === statKey && cache.result) return cache.result;
+
+  const steps = cache ? activitySteps(hit, cache) : readSteps(hit.file);
+  const activeTasks = new Map();
+  const bgStartRe = /Tool is running as a background task with task id:\s*([^\s\r\n]+)/;
+  const bgDescRe = /^Task Description:\s*(.+)$/m;
+  const bgFinishedRe = /Task id "([^"]+)" finished/g;
+  const bgStoppedRe = /All your subagents and background tasks have been stopped/i;
+
+  for (let idx = 0; idx < steps.length; idx += 1) {
+    const st = steps[idx];
+    if (!st || typeof st !== 'object') continue;
+    const content = typeof st.content === 'string' ? st.content : '';
+    if (st.type === 'SYSTEM_MESSAGE' && content) {
+      if (bgStoppedRe.test(content)) {
+        activeTasks.clear();
+        continue;
+      }
+      bgFinishedRe.lastIndex = 0;
+      let match;
+      while ((match = bgFinishedRe.exec(content)) !== null) {
+        activeTasks.delete(match[1]);
+      }
+      continue;
+    }
+    const startMatch = content ? bgStartRe.exec(content) : null;
+    if (st.status === 'RUNNING' || startMatch) {
+      const taskId = startMatch ? startMatch[1] : `step-${st.step_index ?? idx}`;
+      const descMatch = content ? bgDescRe.exec(content) : null;
+      const desc = descMatch ? descMatch[1].trim().slice(0, 80) : '';
+      activeTasks.set(taskId, {taskId, desc, index: idx});
+    }
+  }
+
+  let maxActiveIndex = -1;
+  let lastTaskDesc = '';
+  for (const task of activeTasks.values()) {
+    if (task.index >= maxActiveIndex) {
+      maxActiveIndex = task.index;
+      lastTaskDesc = task.desc;
+    }
+  }
+
+  const waitingForBgTasks = activeTasks.size > 0 && steps.slice(maxActiveIndex + 1).some((st) => (
+    st?.type === 'PLANNER_RESPONSE'
+    && st?.status === 'DONE'
+    && !(Array.isArray(st?.tool_calls) && st.tool_calls.length > 0)
+    && typeof st?.content === 'string'
+    && st.content.trim().length > 0
+  ));
+
+  const result = {
+    found: true,
+    activeTaskCount: activeTasks.size,
+    waitingForBgTasks,
+    taskIds: [...activeTasks.keys()],
+    lastTaskDesc,
+  };
+  if (cache) {
+    cache.statKey = statKey;
+    cache.result = result;
+  }
+  return result;
+}
+
+/**
  * 从 agy transcript 读取最新上下文占用 token 数与最近模型名。
  * 公式与 agy acp usage_update.used 对齐：最新一条含 token 字段的 PLANNER_RESPONSE 的
  * input_tokens + cache_read_tokens + output_tokens。
@@ -135,7 +221,7 @@ export function readContextUsage(dataDir, id, {transcriptPath = '', cache = null
   const statKey = `${hit.file}:${hit.stat.mtimeMs}:${hit.stat.size}`;
   if (cache && cache.statKey === statKey && cache.result) return cache.result;
 
-  const steps = readSteps(hit.file);
+  const steps = cache ? activitySteps(hit, cache) : readSteps(hit.file);
   let hasTurns = false;
   let afterCheckpoint = false;
   let usedTokens = null;
@@ -190,6 +276,24 @@ export function readContextUsage(dataDir, id, {transcriptPath = '', cache = null
   return result;
 }
 
+// 每轮独立缓存。未变化时只 stat；重写时校验完整前缀，末行不完整留到下次再解析。
+function activitySteps({file, stat}, cache) {
+  const stamp = [file, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
+  if (stamp === cache.stamp) return cache.steps;
+  let bytes;
+  try { bytes = fs.readFileSync(file); } catch { return []; }
+  const append = cache.file === file && bytes.subarray(0, cache.offset).equals(cache.prefix);
+  const start = append ? cache.offset : 0;
+  const steps = append ? cache.steps.slice(0, cache.complete) : [];
+  const offset = bytes.lastIndexOf(10) + 1;
+  const parse = line => { if (line.trim()) { try { steps.push(JSON.parse(line)); } catch {} } };
+  for (const line of bytes.toString('utf8', start, offset).split('\n')) parse(line);
+  const complete = steps.length;
+  parse(bytes.toString('utf8', offset));
+  Object.assign(cache, {stamp, file, offset, prefix: bytes.subarray(0, offset), complete, steps});
+  return steps;
+}
+
 export function readSteps(file) {
   let text = '';
   try { text = fs.readFileSync(file, 'utf8'); } catch { return []; }
@@ -201,11 +305,15 @@ export function readSteps(file) {
   return out;
 }
 
-/** 取 <USER_REQUEST> 里的正文；没有标签就原样返回 */
+/** 取 <USER_REQUEST> 里的正文；没有标签就去掉附加元数据后返回 */
 export function userText(content) {
   const s = String(content || '');
   const m = s.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
-  return (m ? m[1] : s).trim();
+  if (m) return m[1].trim();
+  return s
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*$/i, '')
+    .replace(/<SKILL>[\s\S]*$/i, '')
+    .trim();
 }
 
 /** 拆成轮次：[{question, answer, steps}] */

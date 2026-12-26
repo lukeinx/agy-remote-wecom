@@ -173,7 +173,7 @@ test('background-to-terminal handoff blocks concurrent writes, then releases the
   const {reply} = await begin();
   const blocked = await handleHookEvent({conversationId: id, hookEventName: 'PreInvocation', cwd: home, pid: process.pid});
   assert.equal(blocked.terminationBehavior, 'terminate');
-  assert.match(blocked.injectSteps[0].systemMessage.metadata.user_markdown, /仍在后台执行/);
+  assert.match(blocked.injectSteps[0].errorMessage.userMessage, /仍在后台执行/);
   const before = calls.length;
   prompt.resolve({stopReason: 'end_turn'});
   await reply;

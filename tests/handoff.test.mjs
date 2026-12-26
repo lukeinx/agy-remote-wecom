@@ -21,6 +21,7 @@ const {
   setDesktopNotifier,
 } = await import('../daemon/daemon.mjs');
 const {writeNamingPref} = await import('../daemon/naming.mjs');
+const {inspectBackgroundTasks} = await import('../daemon/transcript.mjs');
 writeNamingPref({enabled: false, model: '', source: 'off'});
 
 transport.send = async () => {};
@@ -189,17 +190,134 @@ test('PreInvocation on busy ACP shows rich elapsed/tool hint and registers pendi
     loc: {tty: '/dev/ttys096'},
   });
   assert.equal(blocked.terminationBehavior, 'terminate');
-  const md = blocked.injectSteps[0].systemMessage.metadata.user_markdown;
+  const md = blocked.injectSteps[0].errorMessage.userMessage;
   assert.match(md, /仍在后台执行/);
   assert.match(md, /已运行/);
   assert.match(md, /write_file/);
   assert.match(md, /\/resume/);
   assert.equal(readAcpState().sessions[id]?.waitingPid, process.pid);
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0].title, /仍在后台运行/);
 
   prompt.resolve({stopReason: 'end_turn'});
   await reply;
   await until(() => readAcpState().sessions[id]?.status === 'done');
+  assert.equal(notifications.length, 2);
+  assert.match(notifications[1].title, /已完成/);
+  await tick();
+});
+
+test('PreInvocation on busy ACP auto-queues desktop lastUserInput, drains it in ACP, then hands off', async () => {
+  notifications.length = 0;
+  const id = await createBgSession();
+  const {reply} = await startBgTurn('先跑主任务');
+
+  const rawInput = '<USER_REQUEST>\n不要清理凭证\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-25T10:40:58+08:00.\n</ADDITIONAL_METADATA>';
+  const blocked = await handleHookEvent({
+    conversationId: id,
+    hookEventName: 'PreInvocation',
+    invocationNum: 0,
+    lastUserInput: rawInput,
+    cwd: home,
+    pid: process.pid,
+    loc: {tty: '/dev/ttys095'},
+  });
+  assert.equal(blocked.terminationBehavior, 'terminate');
+  assert.match(blocked.injectSteps[0].errorMessage.userMessage, /已自动加入队列/);
+  assert.equal(readAcpState().sessions[id]?.queuedCount, 1);
   assert.equal(notifications.length, 1);
+  assert.match(notifications[0].title, /已加入后台队列/);
+
+  // Duplicate PreInvocation with same lastUserInput must not enqueue twice
+  await handleHookEvent({
+    conversationId: id,
+    hookEventName: 'PreInvocation',
+    invocationNum: 0,
+    lastUserInput: rawInput,
+    cwd: home,
+    pid: process.pid,
+    loc: {tty: '/dev/ttys095'},
+  });
+  assert.equal(readAcpState().sessions[id]?.queuedCount, 1);
+
+  const closeStart = calls.length;
+  const firstPrompt = prompt;
+  prompt = null;
+  firstPrompt.resolve({stopReason: 'end_turn'});
+  await reply;
+  await until(() => prompt);
+
+  assert.equal(calls.slice(closeStart).some((c) => c.method === 'session/close'), false);
+  const queuedPromptCall = calls.slice(closeStart).find((c) => c.method === 'session/prompt' && c.params.sessionId === id);
+  assert.ok(queuedPromptCall, 'queued desktop message must be sent to ACP before handoff');
+  assert.deepEqual(queuedPromptCall.params.prompt, [{type: 'text', text: '不要清理凭证'}]);
+
+  prompt.resolve({stopReason: 'end_turn'});
+  await until(() => readAcpState().sessions[id]?.status === 'done');
+  assert.ok(calls.slice(closeStart).some((c) => c.method === 'session/close' && c.params.sessionId === id));
+  await tick();
+});
+
+test('detects waitingForBgTasks when transcript has RUNNING task followed by terminal PLANNER_RESPONSE and desktop USER_INPUT', async () => {
+  notifications.length = 0;
+  const id = await createBgSession();
+  const {reply} = await startBgTurn('扫码下载');
+
+  const tf = path.join(home, 'brain', id, '.system_generated', 'logs', 'transcript_full.jsonl');
+  fs.mkdirSync(path.dirname(tf), {recursive: true});
+  const baseSteps = [
+    {
+      step_index: 99,
+      type: 'GENERIC',
+      status: 'RUNNING',
+      content: `Tool is running as a background task with task id: ${id}/task-99\nTask Description: python3 bili_qr_dl.py poll_batch`,
+    },
+    {
+      step_index: 100,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: '请扫码确认登录。',
+    },
+    {
+      step_index: 101,
+      type: 'USER_INPUT',
+      status: 'DONE',
+      content: '<USER_REQUEST>\n不要清理凭证\n</USER_REQUEST>',
+    },
+  ];
+  fs.writeFileSync(tf, baseSteps.map((s) => JSON.stringify(s)).join('\n') + '\n');
+
+  const blocked = await handleHookEvent({
+    conversationId: id,
+    hookEventName: 'PreInvocation',
+    invocationNum: 0,
+    lastUserInput: '不要清理凭证',
+    transcriptPath: tf,
+    cwd: home,
+    pid: process.pid,
+    loc: {tty: '/dev/ttys094'},
+  });
+  assert.equal(blocked.terminationBehavior, 'terminate');
+  assert.match(blocked.injectSteps[0].errorMessage.userMessage, /后台等待任务完成/);
+  const busyState = readAcpState().sessions[id];
+  assert.equal(busyState?.bgTaskWaiting, true);
+  assert.equal(busyState?.bgTaskCount, 1);
+
+  fs.appendFileSync(tf, JSON.stringify({
+    step_index: 102,
+    type: 'SYSTEM_MESSAGE',
+    status: 'DONE',
+    content: `Task id "${id}/task-99" finished with result:\nCommand exited with code 0.`,
+  }) + '\n');
+  const cleared = inspectBackgroundTasks(home, id, {transcriptPath: tf});
+  assert.equal(cleared.activeTaskCount, 0);
+  assert.equal(cleared.waitingForBgTasks, false);
+
+  prompt.resolve({stopReason: 'end_turn'});
+  await reply;
+  await until(() => prompt);
+  prompt.resolve({stopReason: 'end_turn'});
+  await until(() => readAcpState().sessions[id]?.status === 'done');
   await tick();
 });
 

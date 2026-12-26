@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 // agy-remote-wecom 电脑端 CLI：管理单一配置表 ~/.config/agy-remote-wecom/config.json、企微绑定码与后台守护进程（macOS launchd / Linux systemd）。
+import {scheduleUpgrade} from '../daemon/service.mjs';
+import {metricsReport} from '../daemon/operations.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -719,6 +721,10 @@ if (isMainModule()) {
       const msg = await uninstallService();
       uninstallPlugin(loadConfig().agyBin);
       console.log(msg);
+    } else if (command === 'upgrade') {
+      console.log(await scheduleUpgrade(arg1 === 'cancel'));
+    } else if (command === 'metrics') {
+      console.log(metricsReport(RUN_DIR));
     } else if (command === 'status' || command === 'doctor') {
       console.log(await formatStatusMarkdown());
     } else if (command === 'usage' || command === 'quota') {
@@ -733,7 +739,8 @@ if (isMainModule()) {
         '  bind                   重新生成 6 位企微绑定码并等待绑定完成',
         '  status | doctor        查看服务健康状态与活跃会话',
         '  usage | quota          按模型分组查看当前剩余额度与重置时间',
-        `  start | stop | restart 管理后台服务（${serviceBackend() === 'systemd' ? 'Linux systemd --user' : serviceBackend() === 'launchd' ? 'macOS launchd' : 'macOS launchd / Linux systemd'}）`,
+        `  upgrade [cancel] | metrics 空闲切换或查看链路指标
+  start | stop | restart 管理后台服务（${serviceBackend() === 'systemd' ? 'Linux systemd --user' : serviceBackend() === 'launchd' ? 'macOS launchd' : 'macOS launchd / Linux systemd'}）`,
         '  name [名称|auto|off|model <id|default|show>] 会话命名与模型设置',
         '  alias [别名] [目录]    查看或修改 config.json 中的目录别名（rm <别名> 删除）',
         '  install-plugin         仅安装/更新 agy 终端 Hook 插件',

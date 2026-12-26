@@ -1,3 +1,4 @@
+import {IdleUpgrade, fingerprint, noteBuild} from './operations.mjs';
 // agy-remote-wecom 后台守护进程：
 // - 企微智能机器人长连接（WeComTransport）
 // - 后台会话：单进程 `agy acp` 承载多个 ACP 会话（session/new | load | list | prompt | cancel | set_config_option）
@@ -30,7 +31,7 @@ import {
 } from './models.mjs';
 import {fetchCliUsage, formatUsageBody, formatUsageClock} from './usage.mjs';
 import {processContext} from '../plugin/context.mjs';
-import {brainDir, transcriptFile, resolveTranscriptFile, readSteps, turns, lastAnswer, artifacts, readContextUsage, inspectTranscriptActivity, isSubagentSession} from './transcript.mjs';
+import {brainDir, transcriptFile, resolveTranscriptFile, readSteps, turns, lastAnswer, artifacts, readContextUsage, inspectTranscriptActivity, inspectBackgroundTasks, userText, isSubagentSession} from './transcript.mjs';
 import {
   loadTitles,
   saveTitleEntry,
@@ -367,7 +368,7 @@ function makeRun(origin = 'mobile') {
 }
 
 function makeTarget(sessionId, kind, init = {}) {
-  const saved = loadTitles()[sessionId];
+  const saved = (init.savedTitles || loadTitles())[sessionId];
   const initModel = init.model || '';
   const initWindow = Number.isFinite(init.contextWindow) && init.contextWindow > 0
     ? init.contextWindow
@@ -398,6 +399,8 @@ function makeTarget(sessionId, kind, init = {}) {
     usageUpdatedAt: Number.isFinite(init.usageUpdatedAt) ? init.usageUpdatedAt : 0,
     transcriptPath: init.transcriptPath || '',
     _transcriptUsageCache: {},
+    _bgTaskCache: {},
+    _lastBlockNotifyAt: 0,
     busy: false,
     bgActive: false,
     loaded: kind === 'acp',
@@ -627,6 +630,17 @@ function getOrCreateTarget(sessionId, kind, init = {}) {
   writeAcpState();
 }
 
+function getAcpBackgroundInfo(t, transcriptPath = '') {
+  if (!t?.sessionId) {
+    return {found: false, activeTaskCount: 0, waitingForBgTasks: false, taskIds: [], lastTaskDesc: ''};
+  }
+  const cache = t._bgTaskCache || (t._bgTaskCache = {});
+  return inspectBackgroundTasks(liveConfig().agyDataDir, t.sessionId, {
+    transcriptPath: transcriptPath || t.transcriptPath || '',
+    cache,
+  });
+}
+
 export function writeAcpState({clear = false} = {}) {
   const cfg = liveConfig();
   const payload = {
@@ -651,12 +665,16 @@ export function writeAcpState({clear = false} = {}) {
       }
       if (t.kind === 'acp') {
         if (t.busy) {
+          const bgInfo = getAcpBackgroundInfo(t);
           payload.sessions[t.sessionId] = {
             status: 'busy',
             label: t.shortTitle(),
             startedAt: t.currentRun?.startedAt || t.lastActivity || now,
             tool: t.currentRun?.tool || '',
             waitingPid: t.pendingHandoff?.pid || 0,
+            bgTaskWaiting: Boolean(bgInfo.waitingForBgTasks),
+            bgTaskCount: bgInfo.activeTaskCount || 0,
+            queuedCount: t.queue.length,
           };
         } else {
           payload.sessions[t.sessionId] = {
@@ -710,7 +728,7 @@ function registerPendingHandoff(t, {pid = 0, loc = {}, cwd = '', transcriptPath 
   writeAcpState();
 }
 
-async function completePendingHandoff(t, run) {
+async function completePendingHandoff(t, run, {droppedDesktopCount = 0} = {}) {
   const h = t?.pendingHandoff;
   if (!h || t.kind !== 'acp' || t.busy) {
     writeAcpState();
@@ -760,7 +778,10 @@ async function completePendingHandoff(t, run) {
     : stopped
       ? 'Agy Remote · 手机端任务已中断'
       : 'Agy Remote · 手机端任务已完成';
-  const notifyBody = `「${promoted.label()}」已交接给当前终端，请在 Agy 中输入 /resume 刷新画面`;
+  const droppedNote = droppedDesktopCount > 0
+    ? `（另有 ${droppedDesktopCount} 条电脑端排队消息未执行，请按需重发）`
+    : '';
+  const notifyBody = `「${promoted.label()}」已交接给当前终端，请在 Agy 中输入 /resume 刷新画面${droppedNote}`;
   desktopNotifier(notifyTitle, notifyBody);
 }
 
@@ -1413,6 +1434,7 @@ function dispatchNextQueuedTui(t) {
   const next = t.queue.shift();
   if (!injectKind(t.loc)) return;
   const nextRun = makeRun('mobile');
+  transport.trackRun(nextRun);
   nextRun.asyncPushed = true;
   t.pendingMobileRun = nextRun;
   setTimeout(() => {
@@ -1443,6 +1465,7 @@ function watchTranscriptCompletion(t, run) {
     const cfg = liveConfig();
     const act = inspectTranscriptActivity(cfg.agyDataDir, t.sessionId, {
       transcriptPath: t.transcriptPath,
+      cache: run.activityCache ??= {},
       baselineSteps: run.startStepCount,
     });
     if (act.stepCount > run.startStepCount && act.isTerminalAnswer && (Date.now() - act.mtimeMs) >= settleQuietMs) {
@@ -1460,7 +1483,7 @@ function watchTranscriptCompletion(t, run) {
       run.settle(msg);
       if (run.asyncPushed && msg) {
         notePush(t);
-        void sendText(msg).catch(() => {});
+        void transport.metrics.forRun(run, () => sendText(msg)).catch(() => {});
       }
       log(`transcript fallback settled sid=${t.sessionId.slice(0, 8)} steps=${steps.length}`);
       dispatchNextQueuedTui(t);
@@ -1489,6 +1512,7 @@ function watchTerminalAcceptance(t, run) {
     const now = Date.now();
     const act = inspectTranscriptActivity(cfg.agyDataDir, t.sessionId, {
       transcriptPath: t.transcriptPath,
+      cache: run.activityCache ??= {},
       baselineSteps: run.baselineSteps,
       now,
     });
@@ -1525,7 +1549,7 @@ function watchTerminalAcceptance(t, run) {
     log(`terminal accept timeout sid=${t.sessionId.slice(0, 8)}`);
     run.error = '终端未确认收到消息，请检查电脑上的输入框和任务状态后再决定是否重发。';
     const msg = fmtFail(t, run);
-    if (run.settle(msg) && run.asyncPushed) void sendText(msg).catch(() => {});
+    if (run.settle(msg) && run.asyncPushed) void transport.metrics.forRun(run, () => sendText(msg)).catch(() => {});
     if (t.queue.length) {
       void sendText(plainText({head: '⚠️ 排队消息未执行', subject: t.label(), body: `${t.queue.length} 条排队消息已取消，请检查后重发。`})).catch(() => {});
       t.queue = [];
@@ -1579,13 +1603,14 @@ function fmtFail(t, run) {
 }
 
 // ─────────────────────────── 向会话投递消息（对齐 pi-remote 的 2s 同步等待窗口） ───────────────────────────
-function startAcpRun(t, text, media = [], operation = null) {
+function startAcpRun(t, text, media = [], operation = null, {origin = 'mobile'} = {}) {
   t.busy = true;
   const {textWithPaths, promptContent} = composeMediaPrompt(text, media);
   if (!t.firstInput) t.firstInput = stripCtrl(text).slice(0, 80);
   if (!t.customName) triggerAutoNaming(t, text || t.firstInput);
   refreshTargetContext(t);
-  const run = makeRun('mobile');
+  const run = makeRun(origin);
+  if (origin === 'mobile') transport.trackRun(run);
   run.operation = operation;
   run.beforeTokens = t.usedTokens;
   t.currentRun = run;
@@ -1621,7 +1646,7 @@ function startAcpRun(t, text, media = [], operation = null) {
       run.settle(msg);
       if (run.asyncPushed) {
         notePush(t);
-        void sendText(msg).catch((e) => log(`result delivery failed: ${e.message}`));
+        void transport.metrics.forRun(run, () => sendText(msg)).catch((e) => log(`result delivery failed: ${e.message}`));
       }
     } catch (e) {
       t.busy = false;
@@ -1633,20 +1658,22 @@ function startAcpRun(t, text, media = [], operation = null) {
       run.settle(msg);
       if (run.asyncPushed) {
         notePush(t);
-        void sendText(msg).catch((e) => log(`result delivery failed: ${e.message}`));
+        void transport.metrics.forRun(run, () => sendText(msg)).catch((e) => log(`result delivery failed: ${e.message}`));
       }
     } finally {
       cancelPermissions(t);
+      let droppedDesktopCount = 0;
       if (run.error || run.stopped || run.exited) {
+        droppedDesktopCount = t.queue.filter((item) => item?.origin === 'desktop').length;
         if (t.queue.length) void sendText(plainText({head: '⚠️ 排队消息未执行', subject: t.label(), body: `本轮已结束或失败，${t.queue.length} 条排队消息已取消，请检查状态后重发。`})).catch(() => {});
         t.queue = [];
       }
       if (t.queue.length && !t.busy && t.kind === 'acp') {
         const next = t.queue.shift();
-        const nextRun = startAcpRun(t, next.text, next.media);
-        nextRun.asyncPushed = true;
+        const nextRun = startAcpRun(t, next.text, next.media || [], null, {origin: next.origin || 'mobile'});
+        nextRun.asyncPushed = next.origin === 'desktop' ? !muted : true;
       } else if (!t.busy && t.kind === 'acp' && t.pendingHandoff) {
-        await completePendingHandoff(t, run);
+        await completePendingHandoff(t, run, {droppedDesktopCount});
       } else {
         writeAcpState();
       }
@@ -1676,6 +1703,7 @@ async function deliverToTarget(t, text, media = [], ack = {media: false}, {async
         t.pendingMobileRun = run;
         snapshotTranscriptBaseline(t, run);
         await injectText(t.loc, textWithPaths);
+        transport.trackRun(run);
         if (!t.firstInput) t.firstInput = stripCtrl(text).slice(0, 80);
         if (!t.customName) triggerAutoNaming(t, text || t.firstInput);
         t.lastActivity = Date.now();
@@ -1758,6 +1786,7 @@ async function buildRows({find = '', timeoutMs = 20_000} = {}) {
     const customName = savedTitles[s.sessionId]?.title || '';
     if (!existing) {
       targets.set(s.sessionId, makeTarget(s.sessionId, 'history', {
+        savedTitles,
         cwd: s.cwd || os.homedir(),
         name: s.title || '',
         customName,
@@ -2795,6 +2824,7 @@ const moreHelpText = () => [
     "| mode | 模式 | 切换后台会话执行权限模式 |",
     "| name | 命名 | 手动改名或管理自动命名 |",
     "| art | 产物 | 查看或下载当前会话产物 |",
+    "| restart idle / cancel | 重启 空闲 / 取消 | 预约或取消空闲切换 |",
     "| restart | 重启 | 重启服务（`重启 force` 强制） |",
 ].join("\n");
 
@@ -2925,8 +2955,21 @@ export async function handleCommand(text, media = [], ack = {media: false}, {quo
   const {cmd, rest} = parsed;
   if (cmd === 'help') return rest === 'more' ? moreHelpText() : helpText();
   if (cmd === 'ls') {
-    const {live} = await buildRows();
-    return buildLsCard(live);
+    // 活跃集由 hook 和 ACP 生命周期维护，避免只看活跃列表也冷启动 ACP。
+    const live = [...targets.values()].filter(isLiveTarget).sort((a, b) => b.lastActivity - a.lastActivity);
+    const missing = live.filter(t => !t.customName && !t.name);
+    if (missing.length) {
+      const titles = loadTitles();
+      for (const t of missing) t.customName ||= titles[t.sessionId]?.title || '';
+      if (missing.some(t => !t.customName)) {
+        const list = await fetchAcpSessions({timeoutMs: 300});
+        for (const s of list) {
+          const t = targets.get(s.sessionId);
+          if (t && s.title) t.name ||= s.title;
+        }
+      }
+    }
+    return buildLsCard(live.filter(isLiveTarget));
   }
   if (cmd === 'h') {
     const {hist} = await buildRows({find: rest});
@@ -2977,6 +3020,7 @@ export async function handleCommand(text, media = [], ack = {media: false}, {quo
   if (cmd === 'remote') return remoteAll();
   if (cmd === 'mute') return muteAll();
   if (cmd === 'restart') {
+    if (/^(idle|空闲|cancel|取消)$/i.test(rest)) return requestUpgrade(/^(cancel|取消)$/i.test(rest));
     const busyList = [...targets.values()].filter((x) => isLiveTarget(x) && x.busy);
     if (busyList.length && rest.toLowerCase() !== 'force') {
       return plainText({
@@ -3208,6 +3252,7 @@ export async function handleAttachEvent(body = {}) {
   if (existing.kind !== 'acp') return {ok: true, action: 'noop', kind: existing.kind};
 
   if (existing.busy) {
+    const bgInfo = getAcpBackgroundInfo(existing, body.transcriptPath || '');
     registerPendingHandoff(existing, {
       pid,
       loc,
@@ -3221,6 +3266,8 @@ export async function handleAttachEvent(body = {}) {
       busy: true,
       startedAt: existing.currentRun?.startedAt || existing.lastActivity,
       tool: existing.currentRun?.tool || '',
+      bgTaskWaiting: Boolean(bgInfo.waitingForBgTasks),
+      queuedCount: existing.queue.length,
     };
   }
 
@@ -3278,7 +3325,7 @@ export async function handleHookEvent(body) {
     if (run && !run.settled) {
       run.error = body.error || '终端已关闭，本轮未收到结束回传。';
       const msg = fmtFail(t, run);
-      if (run.settle(msg) && run.asyncPushed) void sendText(msg).catch(() => {});
+      if (run.settle(msg) && run.asyncPushed) void transport.metrics.forRun(run, () => sendText(msg)).catch(() => {});
     }
     if (t.queue.length || t.steers.length) void sendText(plainText({head: '⚠️ 排队消息未执行', subject: t.label(), body: '终端已关闭，请选择会话后重发。'})).catch(() => {});
     t.queue = [];
@@ -3300,13 +3347,29 @@ export async function handleHookEvent(body) {
 
   let handedOffFromAcp = false;
   if (existing?.kind === 'acp') {
-    const blocked = (message) => ({
-      injectSteps: [{systemMessage: {systemMessage: '', metadata: {user_markdown: message}}}],
-      ...(ev === 'PreInvocation' ? {terminationBehavior: 'terminate'} : {}),
-    });
+    const blocked = (message) => (ev === 'PreInvocation'
+      ? {
+        injectSteps: [{errorMessage: {userMessage: message}}],
+        terminationBehavior: 'terminate',
+      }
+      : {
+        injectSteps: [{systemMessage: {systemMessage: '', metadata: {user_markdown: message}}}],
+      });
     if (existing.busy) {
       if (ev === 'Stop') return {};
       if (ev === 'PreToolUse') return {decision: 'deny', reason: '同一会话仍在后台执行，请等它结束后重试。'};
+      const bgInfo = getAcpBackgroundInfo(existing, body.transcriptPath || '');
+      let queuedDesktop = false;
+      if (ev === 'PreInvocation' && (Number(body.invocationNum) || 0) === 0) {
+        const desktopText = userText(body.lastUserInput || '').trim();
+        if (desktopText && !desktopText.startsWith('/')) {
+          const tail = existing.queue[existing.queue.length - 1];
+          if (!(tail?.origin === 'desktop' && tail?.text === desktopText)) {
+            existing.queue.push({text: desktopText, media: [], origin: 'desktop'});
+          }
+          queuedDesktop = true;
+        }
+      }
       registerPendingHandoff(existing, {
         pid: body.pid || 0,
         loc: body.loc || {},
@@ -3316,9 +3379,31 @@ export async function handleHookEvent(body) {
       const run = existing.currentRun;
       const detailBits = [];
       if (run?.startedAt) detailBits.push(`已运行 ${human(Date.now() - run.startedAt)}`);
-      if (run?.tool) detailBits.push(`当前动作：\`${run.tool}\``);
+      if (bgInfo.waitingForBgTasks) {
+        detailBits.push(`后台任务等待中${bgInfo.activeTaskCount > 1 ? `（${bgInfo.activeTaskCount} 个）` : ''}`);
+      } else if (run?.tool) {
+        detailBits.push(`当前动作：\`${run.tool}\``);
+      }
       const detail = detailBits.length ? `（${detailBits.join(' · ')}）` : '';
-      return blocked(`⏳ 该会话仍在后台执行${detail}，本条消息暂未发出。完成后将自动交接给当前终端并提醒，届时请输入 \`/resume\` 重新选择本会话刷新画面；也可在企微发送「停止」中断。`);
+      const prefix = `${bgInfo.waitingForBgTasks ? '⏳ 该会话仍在后台等待任务完成' : '⏳ 该会话仍在后台执行'}${detail}`;
+      const message = queuedDesktop
+        ? `${prefix}，本条消息已自动加入队列（排第 ${existing.queue.length} 位）。当前后台结束后会自动接着执行并交接给本终端，届时输入 \`/resume\` 刷新画面；如需中断可在企微发送「停止」。`
+        : `${prefix}，本条消息暂未发出。完成后将自动交接给当前终端并提醒，届时请输入 \`/resume\` 重新选择本会话刷新画面；也可在企微发送「停止」中断。`;
+      if (ev === 'PreInvocation') {
+        const now = Date.now();
+        if (now - (existing._lastBlockNotifyAt || 0) >= 5000) {
+          existing._lastBlockNotifyAt = now;
+          const notifyTitle = queuedDesktop
+            ? 'Agy Remote · 消息已加入后台队列'
+            : 'Agy Remote · 会话仍在后台运行';
+          const stateDesc = bgInfo.waitingForBgTasks ? '正在后台等待任务完成' : '仍在后台执行';
+          const actionDesc = queuedDesktop
+            ? `本条消息已排队（第 ${existing.queue.length} 位），完成后自动接着执行`
+            : '本条消息暂未发出，完成后将自动交接';
+          desktopNotifier(notifyTitle, `「${existing.label()}」${stateDesc}，${actionDesc}`);
+        }
+      }
+      return blocked(message);
     }
     if (existing.loaded) {
       try {
@@ -3479,7 +3564,7 @@ export async function handleHookEvent(body) {
 
     if (shouldPush && msg) {
       notePush(t);
-      void sendText(msg);
+      void transport.metrics.forRun(run, () => sendText(msg));
     }
 
     if (canceled || errored) {
@@ -3496,6 +3581,7 @@ export async function handleHookEvent(body) {
       const next = t.queue.shift();
       if (injectKind(t.loc)) {
         const nextRun = makeRun('mobile');
+        transport.trackRun(nextRun);
         nextRun.asyncPushed = true;
         t.pendingMobileRun = nextRun;
         setTimeout(() => {
@@ -3510,6 +3596,7 @@ export async function handleHookEvent(body) {
         }, 300);
       } else if (!body.continuationActive) {
         const nextRun = makeRun('mobile');
+        transport.trackRun(nextRun);
         nextRun.asyncPushed = true;
         t.busy = true;
         t.currentRun = nextRun;
@@ -3544,6 +3631,7 @@ export const transport = new WeComTransport({
   onBind: async (userid) => saveOwner(userid),
   onMessage: (text, media, ack, meta) => handleCommand(text, media, ack, meta),
   onCard: (ev) => handleCardCallback(ev),
+  recoveryKey: text => parseCmd(text) || uiPending.size || pushedIds.some(id => id !== currentSessionId) ? null : currentSessionId,
   isPriorityCard: isPriorityCardEvent,
   isPriorityMessage: isPriorityCommandText,
   shouldCoalesceText,
@@ -3570,13 +3658,36 @@ function sendJson(res, code, obj) {
   res.end(JSON.stringify(obj));
 }
 
+const build = fingerprint(path.dirname(fileURLToPath(import.meta.url)));
+function readyToUpgrade() {
+  if (shuttingDown || !transport.canUpgrade() || uiPending.size) return false;
+  if (askPending.size || pendingTabs.size) return false;
+  for (const t of targets.values()) {
+    if (t.busy || t.pendingMobileRun || t.pendingHandoff || t.queue.length || t.steers.length) return false;
+    if (t.kind === 'acp' && getAcpBackgroundInfo(t).activeTaskCount) return false;
+  }
+  return true;
+}
+const upgrade = new IdleUpgrade(readyToUpgrade, () => {
+  log('空闲检查通过，开始切换');
+  void shutdownDaemon();
+}, {onError: () => log('空闲检查失败，取消切换')});
+function requestUpgrade(cancel) {
+  if (cancel) return upgrade.cancel();
+  if (!(process.env.XPC_SERVICE_NAME === "dev.agy-remote-wecom.daemon" || process.env.INVOCATION_ID)) return '未由系统服务托管，无法自动切换。';
+  return upgrade.request();
+}
+
 const server = http.createServer(async (req, res) => {
   if (req.headers['x-agy-token'] !== TOKEN) return sendJson(res, 401, {error: 'unauthorized'});
   const url = new URL(req.url || '/', 'http://127.0.0.1');
+  if (req.method === 'POST' && url.pathname === '/upgrade') {
+    return sendJson(res, 200, {reply: requestUpgrade(url.searchParams.has('cancel'))});
+  }
   if (req.method === 'GET' && url.pathname === '/health') {
     const live = [...targets.values()].filter((t) => isLiveTarget(t));
     return sendJson(res, 200, {
-      service: 'agy-remote-wecom',
+      service: 'agy-remote-wecom', build, upgradePending: upgrade.pending,
       version: VERSION,
       diskVersion: diskVersion(),
       wecom: transport.status(),
@@ -3652,6 +3763,7 @@ let shuttingDown = false;
 export async function shutdownDaemon({exit = process.env.AGY_REMOTE_NO_LISTEN !== '1', timeoutMs = 5000} = {}) {
   if (shuttingDown) return;
   shuttingDown = true;
+  upgrade.cancel();
   log('daemon shutting down');
   writeAcpState({clear: true});
   transport.drain();
@@ -3670,6 +3782,7 @@ export async function shutdownDaemon({exit = process.env.AGY_REMOTE_NO_LISTEN !=
 
 if (process.env.AGY_REMOTE_NO_LISTEN !== '1') {
   server.listen(CFG.localPort, '127.0.0.1', () => {
+    noteBuild(RUN_DIR, build);
     log(`daemon up v${VERSION} port=${CFG.localPort}`);
     if (CFG.botId && CFG.secret) transport.start();
     else log('未配置 botId/secret，仅启动本地 HTTP 服务');

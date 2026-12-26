@@ -109,6 +109,15 @@ WantedBy=default.target
 `;
 }
 
+export async function scheduleUpgrade(cancel = false) {
+  const cfg = loadConfig();
+  const token = fs.readFileSync(path.join(RUN_DIR, '.token'), 'utf8').trim();
+  const res = await fetch(`http://127.0.0.1:${cfg.localPort}/upgrade${cancel ? '?cancel' : ''}`, {
+    method: 'POST', headers: {'x-agy-token': token}, signal: AbortSignal.timeout(3000)});
+  if (!res.ok) throw new Error('当前服务不支持空闲切换，请在空闲时先重启一次。');
+  return (await res.json()).reply;
+}
+
 export async function health() {
   const cfg = loadConfig();
   let token;

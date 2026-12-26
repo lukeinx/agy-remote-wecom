@@ -361,3 +361,17 @@ test('plugin/hook.mjs reads ~/.gemini/antigravity-cli/settings.json when AGY_REM
     fs.rmSync(fakeHome, {recursive: true, force: true});
   }
 });
+
+test('idle upgrade can be cancelled and will not drain the active daemon', async () => {
+  const prev = process.env.XPC_SERVICE_NAME;
+  process.env.XPC_SERVICE_NAME = 'dev.agy-remote-wecom.daemon';
+  try {
+    assert.match(await handleCommand('重启 idle'), /已预约/);
+    assert.match(await handleCommand('重启 空闲'), /已在等待/);
+    assert.match(await handleCommand('重启 cancel'), /已取消/);
+    assert.match(await handleCommand('重启 取消'), /没有待处理/);
+  } finally {
+    if (prev === undefined) delete process.env.XPC_SERVICE_NAME;
+    else process.env.XPC_SERVICE_NAME = prev;
+  }
+});
