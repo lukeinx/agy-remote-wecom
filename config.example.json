@@ -31,5 +31,6 @@
   "tmuxSession": "agy",
   "kittySocket": "",             // 如 "unix:/tmp/mykitty"
   "nameWaitMs": 5000,
-  "idleCloseMs": 21600000        // 后台会话空闲关闭（毫秒，默认 6 小时）
+  "idleCloseMs": 21600000,       // 后台会话空闲关闭（毫秒，默认 6 小时）
+  "stallNotifyMs": 900000        // 后台任务无进展提醒（毫秒，默认 15 分钟，0 关闭）
 }

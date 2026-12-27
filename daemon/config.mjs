@@ -66,6 +66,7 @@ export const DEFAULTS = {
   inboxDir: path.join(RUN_DIR, 'inbox'),
   agyDataDir: defaultAgyDataDir(),
   idleCloseMs: 6 * 3600 * 1000,
+  stallNotifyMs: 15 * 60 * 1000,
   nameWaitMs: 5000,
   // 兼容旧字段
   tabTitleEnabled: true,
@@ -266,6 +267,7 @@ export function formatConfigJsonc(raw = {}, {includeDefaults = false} = {}) {
   const kittySocket = src.kittySocket ?? DEFAULTS.kittySocket;
   const nameWaitMs = src.nameWaitMs ?? DEFAULTS.nameWaitMs;
   const idleCloseMs = src.idleCloseMs ?? DEFAULTS.idleCloseMs;
+  const stallNotifyMs = src.stallNotifyMs ?? DEFAULTS.stallNotifyMs;
 
   const entries = [
     // 1. 企微机器人与主人绑定
@@ -356,6 +358,9 @@ export function formatConfigJsonc(raw = {}, {includeDefaults = false} = {}) {
   if (includeDefaults || idleCloseMs !== DEFAULTS.idleCloseMs) {
     advancedEntries.push({key: 'idleCloseMs', value: idleCloseMs, inlineComment: '后台会话空闲关闭（毫秒，默认 6 小时）'});
   }
+  if (includeDefaults || stallNotifyMs !== DEFAULTS.stallNotifyMs) {
+    advancedEntries.push({key: 'stallNotifyMs', value: stallNotifyMs, inlineComment: '后台任务无进展提醒（毫秒，默认 15 分钟，0 关闭）'});
+  }
   if (typeof src.agyDataDir === 'string' && src.agyDataDir.trim() && src.agyDataDir !== DEFAULTS.agyDataDir) {
     advancedEntries.push({key: 'agyDataDir', value: src.agyDataDir});
   }
@@ -377,7 +382,7 @@ export function formatConfigJsonc(raw = {}, {includeDefaults = false} = {}) {
     'remoteConfirm', 'remoteConfirmTimeoutMs',
     'aliases', 'dirAliases',
     'tabTitle', 'tabTitleEnabled', 'namingModel',
-    'localPort', 'agyBin', 'acpProcessPerSession', 'tmuxSession', 'kittySocket', 'nameWaitMs', 'idleCloseMs',
+    'localPort', 'agyBin', 'acpProcessPerSession', 'tmuxSession', 'kittySocket', 'nameWaitMs', 'idleCloseMs', 'stallNotifyMs',
     'agyDataDir', 'inboxDir', 'wsUrl',
   ]);
   let addedCustomHeader = false;
@@ -477,6 +482,9 @@ export function loadConfig() {
   }
   if (!Number.isFinite(cfg.remoteConfirmTimeoutMs) || cfg.remoteConfirmTimeoutMs < 1000 || cfg.remoteConfirmTimeoutMs > 86400000) {
     throw new Error('remoteConfirmTimeoutMs 需在 1000–86400000 毫秒之间');
+  }
+  if (!Number.isFinite(cfg.stallNotifyMs) || (cfg.stallNotifyMs !== 0 && (cfg.stallNotifyMs < 1000 || cfg.stallNotifyMs > 86400000))) {
+    throw new Error('stallNotifyMs 需为 0 或 1000–86400000 毫秒');
   }
   return cfg;
 }

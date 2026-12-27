@@ -122,6 +122,20 @@ export function inspectBackgroundTasks(dataDir, id, {transcriptPath = '', cache 
     waitingForBgTasks: false,
     taskIds: [],
     lastTaskDesc: '',
+    lastTaskStartedAt: 0,
+    lastStepMtimeMs: 0,
+    lastTaskLogMtimeMs: 0,
+  };
+  const latestTaskLogMtime = (paths = []) => {
+    let latest = 0;
+    for (const p of paths) {
+      if (!p) continue;
+      try {
+        const m = fs.statSync(p).mtimeMs;
+        if (m > latest) latest = m;
+      } catch {}
+    }
+    return latest;
   };
   const candidates = [];
   if (transcriptPath) candidates.push(transcriptPath);
@@ -132,12 +146,16 @@ export function inspectBackgroundTasks(dataDir, id, {transcriptPath = '', cache 
   const hit = resolveFirstExistingFile(candidates);
   if (!hit) return empty;
   const statKey = `${hit.file}:${hit.stat.mtimeMs}:${hit.stat.size}`;
-  if (cache && cache.statKey === statKey && cache.result) return cache.result;
+  if (cache && cache.statKey === statKey && cache.result) {
+    const lastTaskLogMtimeMs = cache.taskLogPaths?.length ? latestTaskLogMtime(cache.taskLogPaths) : 0;
+    return {...cache.result, lastTaskLogMtimeMs};
+  }
 
   const steps = cache ? activitySteps(hit, cache) : readSteps(hit.file);
   const activeTasks = new Map();
   const bgStartRe = /Tool is running as a background task with task id:\s*([^\s\r\n]+)/;
   const bgDescRe = /^Task Description:\s*(.+)$/m;
+  const bgLogRe = /^Task logs are available at:\s*file:\/\/([^\s\r\n]+)$/m;
   const bgFinishedRe = /Task id "([^"]+)" finished/g;
   const bgStoppedRe = /All your subagents and background tasks have been stopped/i;
 
@@ -162,16 +180,26 @@ export function inspectBackgroundTasks(dataDir, id, {transcriptPath = '', cache 
       const taskId = startMatch ? startMatch[1] : `step-${st.step_index ?? idx}`;
       const descMatch = content ? bgDescRe.exec(content) : null;
       const desc = descMatch ? descMatch[1].trim().slice(0, 80) : '';
-      activeTasks.set(taskId, {taskId, desc, index: idx});
+      const logMatch = content ? bgLogRe.exec(content) : null;
+      let logPath = '';
+      if (logMatch) {
+        try { logPath = decodeURIComponent(logMatch[1]); } catch { logPath = logMatch[1]; }
+      }
+      const startedAt = typeof st.created_at === 'string' ? (Date.parse(st.created_at) || 0) : 0;
+      activeTasks.set(taskId, {taskId, desc, index: idx, startedAt, logPath});
     }
   }
 
   let maxActiveIndex = -1;
   let lastTaskDesc = '';
+  let lastTaskStartedAt = 0;
+  const taskLogPaths = [];
   for (const task of activeTasks.values()) {
+    if (task.logPath) taskLogPaths.push(task.logPath);
     if (task.index >= maxActiveIndex) {
       maxActiveIndex = task.index;
       lastTaskDesc = task.desc;
+      lastTaskStartedAt = task.startedAt;
     }
   }
 
@@ -183,15 +211,20 @@ export function inspectBackgroundTasks(dataDir, id, {transcriptPath = '', cache 
     && st.content.trim().length > 0
   ));
 
+  const lastTaskLogMtimeMs = latestTaskLogMtime(taskLogPaths);
   const result = {
     found: true,
     activeTaskCount: activeTasks.size,
     waitingForBgTasks,
     taskIds: [...activeTasks.keys()],
     lastTaskDesc,
+    lastTaskStartedAt,
+    lastStepMtimeMs: hit.stat.mtimeMs,
+    lastTaskLogMtimeMs,
   };
   if (cache) {
     cache.statKey = statKey;
+    cache.taskLogPaths = taskLogPaths;
     cache.result = result;
   }
   return result;

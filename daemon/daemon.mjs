@@ -72,6 +72,15 @@ let terminalWatchTiming = {...DEFAULT_TERMINAL_WATCH_TIMING};
 export function setTerminalWatchTimingForTest(overrides = null) {
   terminalWatchTiming = overrides ? {...DEFAULT_TERMINAL_WATCH_TIMING, ...overrides} : {...DEFAULT_TERMINAL_WATCH_TIMING};
 }
+const DEFAULT_ACP_WATCH_TIMING = {
+  pollMs: 60_000,
+  stallNotifyMs: null, // null 表示读取 liveConfig().stallNotifyMs
+  silentStatusMs: 120_000,
+};
+let acpWatchTiming = {...DEFAULT_ACP_WATCH_TIMING};
+export function setAcpWatchTimingForTest(overrides = null) {
+  acpWatchTiming = overrides ? {...DEFAULT_ACP_WATCH_TIMING, ...overrides} : {...DEFAULT_ACP_WATCH_TIMING};
+}
 const EMPH_MAX = 10;
 const EMPH_NAME_MAX = 16;
 const EMPH_DESC_MAX = 15;
@@ -337,8 +346,9 @@ const kindOf = (t) => (t.kind === 'tui' ? '终端可见' : t.kind === 'history' 
 function makeRun(origin = 'mobile') {
   let resolveDone;
   const donePromise = new Promise((r) => { resolveDone = r; });
+  const now = Date.now();
   return {
-    startedAt: Date.now(),
+    startedAt: now,
     endedAt: 0,
     settled: false,
     startStepCount: 0,
@@ -346,7 +356,12 @@ function makeRun(origin = 'mobile') {
     muted: origin === 'desktop' ? muted : false,
     watched: origin === 'mobile',
     chunks: [],
+    segmentChunks: [],
+    lastUpdateAt: now,
     tool: '',
+    toolStartedAt: 0,
+    stallNotifiedAt: 0,
+    stallTimer: null,
     error: '',
     stopped: false,
     stopRequestedAt: 0,
@@ -365,6 +380,17 @@ function makeRun(origin = 'mobile') {
     },
     wait() { return donePromise; },
   };
+}
+
+export function pickAcpAnswer({transcriptAnswer = '', segmentAnswer = '', allChunksAnswer = ''} = {}) {
+  const tx = String(transcriptAnswer || '').trim();
+  const seg = String(segmentAnswer || '').trim();
+  const all = String(allChunksAnswer || '').trim();
+  if (seg) {
+    if (tx && seg.endsWith(tx)) return tx;
+    return seg;
+  }
+  return tx || all;
 }
 
 function makeTarget(sessionId, kind, init = {}) {
@@ -955,6 +981,15 @@ acp.on('update', (sessionId, update) => {
   }
   t.lastActivity = Date.now();
   const kind = update.sessionUpdate;
+  if (t.currentRun && !t.replaying) {
+    t.currentRun.lastUpdateAt = Date.now();
+    if (
+      t.currentRun.stallNotifiedAt > 0
+      && ['tool_call', 'tool_call_update', 'agent_message_chunk', 'agent_thought_chunk', 'plan'].includes(kind)
+    ) {
+      t.currentRun.stallNotifiedAt = 0;
+    }
+  }
   if (kind === 'session_info_update' && update.title) {
     t.name = stripCtrl(update.title);
   } else if (kind === 'config_option_update' && update.configOptions) {
@@ -972,6 +1007,8 @@ acp.on('update', (sessionId, update) => {
       t.contextWindowModel = t.model || '';
     }
   } else if (kind === 'tool_call' && t.currentRun) {
+    t.currentRun.segmentChunks = [];
+    t.currentRun.toolStartedAt = Date.now();
     const nextTool = update.name || update.title || '';
     if (nextTool !== t.currentRun.tool) {
       t.currentRun.tool = nextTool;
@@ -979,7 +1016,10 @@ acp.on('update', (sessionId, update) => {
     }
   } else if (kind === 'agent_message_chunk' && !t.replaying) {
     const chunk = update.content?.text || '';
-    if (t.currentRun && chunk) t.currentRun.chunks.push(chunk);
+    if (t.currentRun && chunk) {
+      t.currentRun.chunks.push(chunk);
+      t.currentRun.segmentChunks.push(chunk);
+    }
   } else if (kind === 'user_message_chunk') {
     const txt = update.content?.text || '';
     if (txt && !t.firstInput) t.firstInput = stripCtrl(txt).slice(0, 80);
@@ -1421,6 +1461,67 @@ function clearRunWatchers(run) {
     clearTimeout(run.completionTimer);
     run.completionTimer = null;
   }
+  if (run.stallTimer) {
+    clearInterval(run.stallTimer);
+    clearTimeout(run.stallTimer);
+    run.stallTimer = null;
+  }
+}
+
+function getRunSilentMs(t, run, bgInfo = null, now = Date.now()) {
+  const info = bgInfo || (t?.kind === 'acp' ? getAcpBackgroundInfo(t) : null);
+  const lastAt = Math.max(
+    run?.startedAt || 0,
+    run?.lastUpdateAt || 0,
+    info?.lastStepMtimeMs || 0,
+    info?.lastTaskLogMtimeMs || 0,
+  );
+  return Math.max(0, now - lastAt);
+}
+
+function watchAcpStall(t, run) {
+  if (run.stallTimer) {
+    clearInterval(run.stallTimer);
+    clearTimeout(run.stallTimer);
+    run.stallTimer = null;
+  }
+  const pollMs = Math.max(20, Number(acpWatchTiming.pollMs) || 60_000);
+  run.stallTimer = setInterval(() => {
+    if (t.currentRun !== run || !t.busy || run.settled || t.kind !== 'acp') {
+      clearInterval(run.stallTimer);
+      run.stallTimer = null;
+      return;
+    }
+    if (hasPendingUi(t)) return;
+    const threshold = acpWatchTiming.stallNotifyMs != null ? acpWatchTiming.stallNotifyMs : liveConfig().stallNotifyMs;
+    if (!threshold || threshold <= 0) return;
+    const bgInfo = getAcpBackgroundInfo(t);
+    const silentMs = getRunSilentMs(t, run, bgInfo);
+    if (silentMs < threshold) {
+      if (run.stallNotifiedAt > 0 && silentMs < Math.min(threshold, 60_000)) {
+        run.stallNotifiedAt = 0;
+      }
+      return;
+    }
+    if (run.stallNotifiedAt > 0) return;
+    if ((run.origin === 'mobile' && !run.asyncPushed) || (run.origin === 'desktop' && run.muted)) return;
+    run.stallNotifiedAt = Date.now();
+    log(`acp stall detected sid=${t.sessionId.slice(0, 8)} silentMs=${silentMs} bgTasks=${bgInfo.activeTaskCount}`);
+    const elapsed = human(Date.now() - run.startedAt);
+    const silent = human(silentMs);
+    const statusLine = bgInfo.activeTaskCount > 0
+      ? `已运行 ${elapsed}，最近 ${silent} 无新输出，当前等待后台任务${bgInfo.lastTaskDesc ? `：\`${clip(bgInfo.lastTaskDesc, 60)}\`` : ''}。`
+      : `已运行 ${elapsed}，最近 ${silent} 无新输出${run.tool ? `（当前动作：${run.tool}）` : ''}。`;
+    const msg = sessionText(t, {
+      head: '⏰ 任务长时间无进展',
+      subject: t.label(),
+      body: `${statusLine}\n\n可能卡在耗时命令、macOS 锁屏/弹窗或网络等待中。`,
+      foot: '发送 `状态` 查看详情 · 发送 `停止` 中断任务',
+    });
+    notePush(t);
+    void sendText(msg).catch((e) => log(`stall alert delivery failed: ${e.message}`));
+  }, pollMs);
+  run.stallTimer.unref?.();
 }
 
 function snapshotTranscriptBaseline(t, run) {
@@ -1615,6 +1716,7 @@ function startAcpRun(t, text, media = [], operation = null, {origin = 'mobile'} 
   run.beforeTokens = t.usedTokens;
   t.currentRun = run;
   t.lastActivity = Date.now();
+  watchAcpStall(t, run);
   writeAcpState();
 
   (async () => {
@@ -1625,6 +1727,7 @@ function startAcpRun(t, text, media = [], operation = null, {origin = 'mobile'} 
         sessionId: t.sessionId,
         prompt: promptContent,
       }, 0);
+      clearRunWatchers(run);
       refreshTargetContext(t);
       if (res?.usage?.totalTokens && !t.usedTokensKnown) {
         t.usedTokens = res.usage.totalTokens;
@@ -1633,7 +1736,11 @@ function startAcpRun(t, text, media = [], operation = null, {origin = 'mobile'} 
       }
       const steps = readSteps(resolveTranscriptFile(liveConfig().agyDataDir, t.sessionId, {transcriptPath: t.transcriptPath}));
       const last = lastAnswer(steps.slice(run.startStepCount));
-      const answer = (run.chunks.join('') || last?.answer || '').trim();
+      const answer = pickAcpAnswer({
+        transcriptAnswer: last?.answer || '',
+        segmentAnswer: run.segmentChunks.join(''),
+        allChunksAnswer: run.chunks.join(''),
+      });
       run.stopped = res?.stopReason === 'cancelled';
       if (res?.stopReason && !['end_turn', 'cancelled'].includes(res.stopReason)) {
         run.error = {max_tokens: '达到输出 Token 上限', max_turn_requests: '达到本轮请求次数上限', refusal: '模型拒绝继续执行'}[res.stopReason] || `本轮未正常完成：${res.stopReason}`;
@@ -1649,18 +1756,24 @@ function startAcpRun(t, text, media = [], operation = null, {origin = 'mobile'} 
         void transport.metrics.forRun(run, () => sendText(msg)).catch((e) => log(`result delivery failed: ${e.message}`));
       }
     } catch (e) {
+      clearRunWatchers(run);
       t.busy = false;
       t.currentRun = null;
       const canceled = !e?.exited && /cancel|abort/i.test(e?.message || '');
       run.stopped = canceled;
       run.error = e?.message || String(e);
-      const msg = canceled ? fmtDone(t, run, run.chunks.join('').trim() || '任务已中断。') : fmtFail(t, run);
+      const cancelAnswer = pickAcpAnswer({
+        segmentAnswer: run.segmentChunks.join(''),
+        allChunksAnswer: run.chunks.join(''),
+      });
+      const msg = canceled ? fmtDone(t, run, cancelAnswer || '任务已中断。') : fmtFail(t, run);
       run.settle(msg);
       if (run.asyncPushed) {
         notePush(t);
         void transport.metrics.forRun(run, () => sendText(msg)).catch((e) => log(`result delivery failed: ${e.message}`));
       }
     } finally {
+      clearRunWatchers(run);
       cancelPermissions(t);
       let droppedDesktopCount = 0;
       if (run.error || run.stopped || run.exited) {
@@ -2402,6 +2515,21 @@ function buildStatus(t = currentTarget()) {
   if (t.busy || t.pendingMobileRun) {
     const r = t.currentRun || t.pendingMobileRun || {startedAt: Date.now()};
     const steerNote = t.steers?.length ? `，待注入插话 ${t.steers.length} 条` : '';
+    if (t.kind === 'acp' && t.busy && !t.pendingMobileRun) {
+      const bgInfo = getAcpBackgroundInfo(t);
+      const silentMs = getRunSilentMs(t, r, bgInfo);
+      const silentMin = acpWatchTiming.silentStatusMs ?? 120_000;
+      const silentNote = silentMs >= silentMin ? `（已 ${human(silentMs)} 无新输出）` : '';
+      const actionPart = bgInfo.activeTaskCount > 0
+        ? `，等待后台任务${bgInfo.activeTaskCount > 1 ? `（${bgInfo.activeTaskCount} 个）` : ''}${bgInfo.lastTaskDesc ? `：\`${clip(bgInfo.lastTaskDesc, 56)}\`` : ''}`
+        : (r.tool ? `，当前动作：${r.tool}` : '');
+      return sessionText(t, {
+        head: bgInfo.waitingForBgTasks ? '⏳ 等待后台任务' : '⏳ 运行中',
+        subject: t.label(),
+        body: `已运行 ${human(Date.now() - r.startedAt)}${actionPart}${silentNote}${steerNote}。\n\n${info}`,
+        foot: [...tunnel, ...mutedFoot(), ...updateFoot(), stopHint].join(' · '),
+      });
+    }
     return sessionText(t, {
       head: t.pendingMobileRun ? '⏳ 等待终端接收' : '⏳ 运行中',
       subject: t.label(),
